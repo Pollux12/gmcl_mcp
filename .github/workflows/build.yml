@@ -32,14 +32,8 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $dest
           Add-Content -Path $env:GITHUB_PATH -Value $dest
 
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
-
-      - name: Generate project files
-        run: premake5 vs2022
-
       - name: Build (Release|x64)
-        run: msbuild build/gmod-mcp.sln /p:Configuration=Release /p:Platform=x64 /m /v:minimal /nologo
+        run: ./scripts/build.ps1 -NoServer
 
       - name: Upload native binaries
         uses: actions/upload-artifact@v4

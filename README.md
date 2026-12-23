@@ -1,6 +1,6 @@
 # gmod-mcp
 
-[![Build](https://github.com/TomDotBat/gmcl_mcp/actions/workflows/build.yml/badge.svg)](https://github.com/TomDotBat/gmcl_mcp/actions/workflows/build.yml)
+[![Build](https://github.com/Pollux12/gmcl_mcp/actions/workflows/build.yml/badge.svg)](https://github.com/Pollux12/gmcl_mcp/actions/workflows/build.yml)
 
 An [MCP](https://modelcontextprotocol.io) server that lets an AI agent **launch, see and
 use Garry's Mod to test client-side code**, without disturbing the person at the computer.
