@@ -31,9 +31,10 @@ server/  (TypeScript MCP server)  ──shells out──►  injector.exe  (list
   │  named pipe \\.\pipe\gmod_mcp_<pid> (length-prefixed JSON)
   ▼
 core.dll  (injected, x64)
-  ├─ session         attached, visible or hidden; closes a launched game after 30 idle minutes
+  ├─ session         attached, visible or hidden; closes a launched game after 30 idle
+  │                  minutes and keeps it from blocking the user's own copy
   ├─ settings_guard  keeps the game's video settings in memory (launched games)
-  ├─ virtual_input   cursor, mouse and keyboard private to the game (hidden games)
+  ├─ virtual_input   cursor, mouse and keyboard private to the game (launched games)
   ├─ ipc_server      pipe server thread
   ├─ command_queue   hand-off to the main thread
   ├─ pump            window subclass that keeps the agent loaded, and the C function its
@@ -155,6 +156,14 @@ return MyMenu.Total
 - It closes itself after 30 minutes without a command.
 - Each hidden game has its own desktop, so several can run side by side
   (`allowMultiple`). Each agent session is connected to one game at a time.
+- You can open your own game next to it, but not through Steam, which counts any open copy
+  as running. Start `bin/win64/gmod.exe` directly.
+
+### Watching
+
+`gmod_launch` with `visible: true` opens a normal window with sound. The agent uses it
+exactly as it would a hidden game, with its own cursor drawn in yellow, and your mouse
+stays yours. The window can take focus when it opens.
 
 ## Development workflow
 

@@ -1,16 +1,17 @@
-// virtual_input.h — a mouse and keyboard private to a hidden game.
+// virtual_input.h — a mouse and keyboard private to a launched game.
 //
 // Input is posted to the game window as the messages Windows sends for a real
 // device, so it takes the engine's normal path: key state, binds, VGUI, then the
-// player command. Windows has no cursor for a desktop that isn't on screen, so for
-// hidden games the cursor and key-state queries are answered from here too.
+// player command. The cursor and key-state queries are answered from here too: a
+// desktop that isn't on screen has no cursor, and in a visible game the real one is
+// the user's.
 #pragma once
 
 struct lua_State;
 
 namespace mcp {
 
-// Answers cursor and key-state queries from the virtual devices (hidden games only).
+// Answers cursor and key-state queries from the virtual devices (launched games only).
 bool InstallVirtualInput();
 
 // Lua: mouse(event, x, y [, button | wheelDelta]); event is one of

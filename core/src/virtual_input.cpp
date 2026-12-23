@@ -1,7 +1,6 @@
 #include "virtual_input.h"
 #include "common.h"
 #include "pump.h"
-#include "session.h"
 
 #include "GarrysMod/Lua/Interface.h"
 #include "GarrysMod/Lua/LuaInterface.h"
@@ -92,7 +91,6 @@ namespace {
 }
 
 bool InstallVirtualInput() {
-    if (CurrentSession() != Session::Hidden) return false;
     const bool ok =
         MH_CreateHookApi(L"user32", "GetCursorPos", reinterpret_cast<void*>(&GetCursorPosHook),
                          reinterpret_cast<void**>(&g_getCursorPos)) == MH_OK &&

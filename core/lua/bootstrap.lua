@@ -14,6 +14,7 @@ MCP = MCP or {}
 MCP.version = "0.2.0"
 
 local native = _mcp_native
+local launched = native.session ~= "attached"
 
 ----------------------------------------------------------------------
 -- Helpers
@@ -492,11 +493,11 @@ local function useMouse(args)
 	return result
 end
 
--- In a game the user can see, the engine follows their real mouse. Clicks call the
--- panel's handler instead, which needs no cursor.
+-- A game the user opened follows their real mouse. Clicks call the panel's handler
+-- instead, which needs no cursor.
 local function useMouseDirectly(args)
 	if args.drag or args.dragTo or args.scroll or args.holdMs then
-		error("dragging, scrolling and holding need a hidden game (gmod_launch without visible)", 0)
+		error("dragging, scrolling and holding need a game started by gmod_launch", 0)
 	end
 	local x, y, panel = targetPoint(args)
 	local hit = topPanelAt(x, y)
@@ -752,7 +753,7 @@ local TOOLS = {}
 local currentRun
 
 function TOOLS.mouse(args)
-	return (native.hidden and useMouse or useMouseDirectly)(args)
+	return (launched and useMouse or useMouseDirectly)(args)
 end
 
 function TOOLS.keyboard(args)
@@ -760,7 +761,7 @@ function TOOLS.keyboard(args)
 	if not args.text and not args.key and not args.release then error("give text, key, or release", 0) end
 	if args.release then releaseHeld(false) end
 	if panel then
-		if native.hidden then useMouse({ panel = panel, click = true }) else panel:RequestFocus() end
+		if launched then useMouse({ panel = panel, click = true }) else panel:RequestFocus() end
 	end
 	if args.text then
 		local focus = vgui.GetKeyboardFocus()
@@ -1166,6 +1167,17 @@ hook.Add("Think", "gmod_mcp_runs", function()
 	stepRuns()
 end)
 
+-- Shows a watching user where the agent's cursor is.
+local function drawCursor()
+	if native.session ~= "visible" or not vgui.CursorVisible() then return end
+	local x, y = input.GetCursorPos()
+	draw.NoTexture()
+	surface.SetDrawColor(0, 0, 0)
+	surface.DrawPoly({ { x = x - 2, y = y - 4 }, { x = x + 19, y = y + 17 }, { x = x - 2, y = y + 26 } })
+	surface.SetDrawColor(255, 200, 0)
+	surface.DrawPoly({ { x = x, y = y }, { x = x + 15, y = y + 15 }, { x = x, y = y + 21 } })
+end
+
 local function overlay()
 	local now = SysTime()
 	smoothFrames = now - lastFrame < 0.1 and smoothFrames + 1 or 0
@@ -1173,6 +1185,7 @@ local function overlay()
 	native.pump()
 	if now - lastThink > 0.25 then stepRuns() end
 	takeCaptures()
+	if not MENU_DLL then drawCursor() end
 end
 
 hook.Add("DrawOverlay", "gmod_mcp_pump", function()
