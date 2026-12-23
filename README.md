@@ -151,7 +151,7 @@ return MyMenu.Total
 
 - It runs with `-insecure`, so it cannot join VAC-secured servers. There is no option to
   turn this off. Test servers need `-insecure` too if they are VAC-secured.
-- `connect` accepts only loopback and private network addresses.
+- `connect` accepts only loopback, private network and Tailscale addresses.
 - `gmod_close` ends the process, so the game never saves its config. `quit` is refused.
 - It closes itself after 30 minutes without a command.
 - Each hidden game has its own desktop, so several can run side by side
@@ -188,6 +188,10 @@ child of another game counts as a game.
 
 **Screenshots and scripts fail at the main menu.** They need a loaded map. `gmod_panels`
 and `gmod_console` work there.
+
+**`connect` fails with "Connection failed after 6 retries".** Use the address the server
+prints as `Network: IP` when it starts. With a VPN such as Tailscale, that is the VPN
+address and `127.0.0.1` does not reach the server.
 
 **A script ends with "the run was lost".** Changing map recreates the client Lua state.
 Use `gmod_wait_for` with `inGame` to wait across a map change.

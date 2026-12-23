@@ -48,10 +48,10 @@ export async function status() {
 }
 
 // Joining a server with an injected client is only appropriate on the user's own
-// machines, so connect is limited to loopback and private addresses.
+// machines, so connect is limited to loopback, private and Tailscale addresses.
 function assertLocalAddress(address: string) {
   const host = address.replace(/^"|"$/g, "").replace(/:\d+$/, "");
-  const local = /^(localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/i;
+  const local = /^(localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)$/i;
   if (!local.test(host)) throw new Error(`${host} is not a local server address. Only local dedicated servers can be joined.`);
 }
 

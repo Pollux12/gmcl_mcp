@@ -97,7 +97,7 @@ tool(
   "Start Garry's Mod for testing and connect to it, or connect to a game that is already open (attach). It runs hidden and muted at 1920x1080, without touching the user's screen, mouse or settings; pass visible when the user wants to watch. Returns once the map (or main menu) is ready. Refuses if any game is open. Close it with gmod_close when done.",
   {
     map: z.string().optional().describe("Map to load on a local listen server, e.g. gm_construct"),
-    connect: z.string().optional().describe("Local dedicated server to join instead, e.g. 127.0.0.1:27015"),
+    connect: z.string().optional().describe("Local dedicated server to join instead: the IP and port it prints as \"Network: IP\" when starting. 127.0.0.1 may not reach it"),
     workshop: z.boolean().optional().describe("Load the user's workshop addons. Can take minutes"),
     visible: z.boolean().optional().describe("Show the game in a window on the user's screen, with sound, so they can watch. Only when they ask"),
     allowMultiple: z.boolean().optional().describe("Launch even though a game is open. If it is the user's own game, only with their permission"),
