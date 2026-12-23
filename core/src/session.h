@@ -10,6 +10,12 @@ namespace mcp {
 enum class Session { Attached, Visible, Hidden };
 
 Session CurrentSession();
+// "attached", "visible" or "hidden".
+const char* SessionName();
+
+// Keeps a launched game from holding the lock that limits Garry's Mod to one copy,
+// so the user can still open their own.
+bool InstallInstanceLockBypass();
 
 // Records agent activity. A launched game that sees none for kIdleLimitMinutes
 // is terminated by the watchdog.

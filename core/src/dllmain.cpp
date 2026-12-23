@@ -33,7 +33,8 @@ namespace {
         MCP_LOG("core.dll worker starting (v" GMOD_MCP_VERSION ")");
         bool guarded = true;
         if (mcp::CurrentSession() != mcp::Session::Attached) {
-            guarded = MH_Initialize() == MH_OK && mcp::InstallSettingsGuard();
+            guarded = MH_Initialize() == MH_OK && mcp::InstallSettingsGuard() &&
+                      mcp::InstallInstanceLockBypass();
             mcp::InstallVirtualInput();
             mcp::StartIdleWatchdog();
         }

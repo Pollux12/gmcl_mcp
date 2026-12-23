@@ -1,7 +1,10 @@
 #include "session.h"
 #include "common.h"
 
+#include "MinHook.h"
+
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <thread>
 
@@ -10,6 +13,13 @@ namespace mcp {
 namespace {
     constexpr ULONGLONG kIdleLimitMinutes = 30;
     std::atomic<ULONGLONG> g_lastActivity{0};
+
+    decltype(&CreateMutexA) g_createMutex = nullptr;
+
+    HANDLE WINAPI CreateMutexHook(LPSECURITY_ATTRIBUTES attributes, BOOL owned, LPCSTR name) {
+        const bool instanceLock = name && strcmp(name, "hl2_singleton_mutex") == 0;
+        return g_createMutex(attributes, owned, instanceLock ? nullptr : name);
+    }
 }
 
 Session CurrentSession() {
@@ -22,6 +32,20 @@ Session CurrentSession() {
         return Session::Attached;
     }();
     return session;
+}
+
+const char* SessionName() {
+    switch (CurrentSession()) {
+    case Session::Hidden: return "hidden";
+    case Session::Visible: return "visible";
+    default: return "attached";
+    }
+}
+
+bool InstallInstanceLockBypass() {
+    return MH_CreateHookApi(L"kernel32", "CreateMutexA", reinterpret_cast<void*>(&CreateMutexHook),
+                            reinterpret_cast<void**>(&g_createMutex)) == MH_OK &&
+           MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
 }
 
 void TouchActivity() { g_lastActivity = GetTickCount64(); }
