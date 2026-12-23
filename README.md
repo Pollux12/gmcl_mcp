@@ -2,47 +2,47 @@
 
 [![Build](https://github.com/TomDotBat/gmcl_mcp/actions/workflows/build.yml/badge.svg)](https://github.com/TomDotBat/gmcl_mcp/actions/workflows/build.yml)
 
-An [MCP](https://modelcontextprotocol.io) server that lets an AI agent **play Garry's
-Mod by hooking the game directly**.
+An [MCP](https://modelcontextprotocol.io) server that lets an AI agent **launch, see and
+use Garry's Mod to test client-side code**, without disturbing the person at the computer.
 
-A small C++ DLL (`core.dll`) is injected into the game and:
+`gmod_launch` starts the game on a hidden Windows desktop with a small C++ DLL
+(`core.dll`) loaded into it. The DLL:
 
-- **bridges the Lua runtime** — run Lua, read structured game state (player, weapon,
-  aim, nearby entities), introspect the VGUI panel tree;
-- **captures screenshots** — via GMod's `render.Capture` from a per-frame render pass
-  (no Direct3D device is created, so injection can't destabilise the renderer);
-- **injects input at the engine level** — movement, look, fire, jump, VGUI clicks and
-  typing — via a `CreateMove`/`CUserCmd` model and the `gui`/`input` libraries, so
-  **your real mouse and keyboard are never touched**;
-- **runs console commands** through the engine console (`ClientCmd_Unrestricted`) —
-  `map`, `connect`, `disconnect`, cvars, all unrestricted;
-- **captures the console** — engine `Msg`/`Warning`/`Error` and Lua `print`.
+- **bridges the Lua runtime**: runs scripts that can wait, click, type, move and take
+  screenshots in one go, and collects Lua errors;
+- **captures screenshots** with GMod's `render.Capture`, including the HUD and menus;
+- **delivers real input privately**: clicks, drags, typing and key presses go through the
+  game's own window messages, so binds, `input.IsKeyDown` and Derma behave as they do for
+  a player while your mouse, keyboard and focus are left alone;
+- **runs console commands** and **captures the console**, on the client and on a listen
+  server;
+- **keeps your settings**: video settings the game tries to save stay in memory.
 
-> Built and verified against the **64-bit Garry's Mod client on Windows**
-> (`gmod_win64.exe`), which is the default on the main branch since the 64-bit update.
-> See [Branch &amp; bitness](#branch--bitness).
+It is client-side only. Built and verified against the 64-bit Garry's Mod client on
+Windows, on the `x86-64` beta branch. See [Branch &amp; bitness](#branch--bitness).
 
 ## Architecture
 
 ```
-Claude (AI agent)
+AI agent
   │  MCP stdio
   ▼
-server/  (TypeScript MCP server)  ──shells out──►  injector.exe  (finds gmod.exe, LoadLibrary-injects core.dll)
-  │  named pipe \\.\pipe\gmod_mcp (length-prefixed JSON)
+server/  (TypeScript MCP server)  ──shells out──►  injector.exe  (lists, launches, injects and closes games)
+  │  named pipe \\.\pipe\gmod_mcp_<pid> (length-prefixed JSON)
   ▼
 core.dll  (injected, x64)
+  ├─ session         attached, visible or hidden; closes a launched game after 30 idle minutes
+  ├─ settings_guard  keeps the game's video settings in memory (launched games)
+  ├─ virtual_input   cursor, mouse and keyboard private to the game (hidden games)
   ├─ ipc_server      pipe server thread
   ├─ command_queue   hand-off to the main thread
-  ├─ pump            window subclass + a C fn the agent calls from DrawOverlay; drains
-  │                  the queue on the main thread (no D3D device — nothing to crash)
-  ├─ lua_bridge      CreateInterface("LUASHARED003") → ILuaInterface (re-resolved each
-  │                  frame so it survives map changes); registers _mcp_native_pump
-  ├─ engine_console  IVEngineClient::ClientCmd_Unrestricted (map/connect/cvars)
-  ├─ console_log     tier0 spew func (SpewOutputFunc) / LoggingSystem listener
-  │                  (old x86-64 beta branch)
-  └─ bootstrap.lua   the in-game agent: input, state, VGUI, render.Capture screenshots,
-                     DrawOverlay pump hook, marks, error capture (hot-reloadable)
+  ├─ pump            window subclass that keeps the agent loaded, and the C function its
+  │                  DrawOverlay hook calls to drain the queue
+  ├─ lua_bridge      CreateInterface("LUASHARED003") → ILuaInterface, re-resolved each
+  │                  frame so it survives map changes
+  ├─ engine_console  IVEngineClient::ClientCmd_Unrestricted
+  ├─ console_log     tier0 LoggingSystem listener or spew function, whichever exists
+  └─ bootstrap.lua   the in-game agent: scripts, tools, panel lookup, error capture
 ```
 
 See [`docs/protocol.md`](docs/protocol.md) for the wire protocol.
@@ -77,7 +77,7 @@ Skip to [Run](#run) once both zips are in place.
 
 Needed if you're changing `core/` or `injector/`.
 
-- **Visual Studio 2022** or **VS 2022 Build Tools** (Desktop C++ / MSVC x64) + Windows SDK
+- **Visual Studio 2022 or 2026**, or their Build Tools (Desktop C++ / MSVC x64) + Windows SDK
 - **premake5** (`premake5.exe` on PATH)
 
 Third-party deps are vendored under `core/third_party/` (`garrysmod_common` and
@@ -89,15 +89,8 @@ git submodule update --init --recursive
 ```
 
 ```powershell
-# Native (core.dll + injector.exe) -> build/bin/Release/
-premake5 vs2022
-# open a "x64 Native Tools" prompt, or run vcvars64.bat, then:
-msbuild build/gmod-mcp.sln /p:Configuration=Release /p:Platform=x64 /m
-
-# MCP server
-cd server
-npm install
-npm run build
+pwsh scripts/build.ps1            # native + server
+pwsh scripts/build.ps1 -NoServer  # native only
 ```
 
 Outputs land in `build/bin/Release/`: `core.dll`, `injector.exe`, and a copy of
@@ -105,7 +98,7 @@ Outputs land in `build/bin/Release/`: `core.dll`, `injector.exe`, and a copy of
 
 ## Run
 
-1. Launch Garry's Mod (64-bit, `gmod_win64.exe` — the default on Windows).
+1. Start Steam.
 2. Wire the MCP server into your client. Example (`claude_desktop_config.json` /
    Claude Code / Cursor):
 
@@ -120,107 +113,82 @@ Outputs land in `build/bin/Release/`: `core.dll`, `injector.exe`, and a copy of
    }
    ```
 
-   The server auto-discovers `injector.exe` under `build/bin/Release|Debug`; override
-   with the `GMOD_MCP_INJECTOR` env var if you moved it.
-3. Ask the agent to call `gmod_status`, then `gmod_inject`. Once injected and you are
-   **in a map**, all tools are live.
+   The server finds `injector.exe` under `build/bin/Release|Debug`; override with the
+   `GMOD_MCP_INJECTOR` env var if you moved it. The game is found through Steam; override
+   with `GMOD_PATH` (the `GarrysMod` folder).
+3. Ask the agent to call `gmod_launch` with a map.
 
 ## Tools
 
-| Tool                     | What it does                                                      |
-| ------------------------ | ----------------------------------------------------------------- |
-| `gmod_status`          | Is the game up? DLL injected? pipe alive? Lua realm?              |
-| `gmod_inject`          | Inject`core.dll` into the running game                          |
-| `gmod_reload_agent`    | Hot-reload`bootstrap.lua` (no restart)                          |
-| `gmod_lua_run`         | Run Lua in the client realm; returns print output + return values |
-| `gmod_get_state`       | Structured player/world snapshot                                  |
-| `gmod_console_log`     | Recent console output (engine + Lua`print`)                     |
-| `gmod_console_command` | Run **any** command via the engine console (unrestricted): `map`, `connect`, `disconnect`, cvars |
-| `gmod_wait_for`        | Block until a condition holds: Lua expression, console regex, hook fired, new Lua error, or in-game (survives map loads) |
-| `gmod_lua_errors`      | Structured Lua errors (message, file/line, stack, addon, repeat count), incremental via `since`/`epoch` |
-| `gmod_screenshot`      | Full frame incl. HUD/menus via render.Capture (PNG/JPEG, optional region). `marks` overlays numbered labels on clickable panels and/or entities, with a legend |
-| `gmod_screenshot_panel`| Screenshot one VGUI panel (by substring / x,y / focused) + padding |
-| `gmod_input`           | Hold/clear buttons and analog movement (−1..1)                   |
-| `gmod_input_clear`     | Release all synthesised input                                     |
-| `gmod_look`            | Aim toward an angle (smooth or instant; abs/rel)                  |
-| `gmod_press`           | Tap a button once                                                 |
-| `gmod_dump_vgui`       | Dump the VGUI panel tree (class/name/rect/text)                   |
-| `gmod_cursor`          | Move the in-game cursor / click a VGUI panel (by `mark`, x/y, or panel text) |
-| `gmod_type`            | Type into a VGUI text entry (focused, by `mark`, or by panel text) |
+| Tool | What it does |
+| --- | --- |
+| `gmod_launch` | Start a hidden, muted game at 1920x1080 on a map, a local dedicated server or the main menu. Can also be visible, load workshop addons, or attach to an open game |
+| `gmod_close` | Close the launched game |
+| `gmod_status` | List open games and who opened them |
+| `gmod_lua_run` | Run a Lua script that can `wait()` and call the tools below as functions |
+| `gmod_wait_for` | Wait for in-game, a Lua expression, a console line, a hook or a Lua error; survives map changes |
+| `gmod_console` | Run a console command and read what it printed, or read the console |
+| `gmod_lua_errors` | Structured client Lua errors, merged and incremental |
+| `gmod_screenshot` | The screen, a panel or a region, optionally with numbered marks on panels and entities |
+| `gmod_panels` | The VGUI tree, or one panel in detail: whether it can be clicked, its state and the Lua that defines it |
+| `gmod_mouse` | Hover, click, double-click, drag, scroll, hold |
+| `gmod_keyboard` | Type text, press keys and combinations |
+| `gmod_player` | Move, look and act as the player |
 
-### Agent workflow
+### One script instead of many calls
 
-A few patterns that make agents faster and more reliable:
+```lua
+keyboard{key="F4"}
+wait(function() return IsValid(MyMenu) end)
+mouse{panel=MyMenu.Buy, click=true}
+wait(0.5)
+screenshot{}
+return MyMenu.Total
+```
 
-- **Wait, don't poll.** After `gmod_console_command map gm_construct` (or `connect`),
-  call `gmod_wait_for {inGame: true, timeoutMs: 60000}`. To wait for something in the
-  game, use `{lua: "IsValid(LocalPlayer()) and LocalPlayer():Alive()"}`,
-  `{hook: "PlayerSpawn"}`, or `{console: "regex"}`. A timeout returns `matched: false`
-  rather than an error.
-- **Act on what you see.** `gmod_screenshot {marks: "panels"}` numbers every clickable
-  panel and returns a legend. Then call `gmod_cursor {mark: 4, click: true}` or
-  `gmod_type {mark: 5, text: "...", enter: true}`. No pixel guessing needed.
-  `marks: "entities"` tags visible entities with their ids.
-- **Edit, test, fix.** After changing Lua, call `gmod_lua_errors` (pass back the
-  `nextSeq`/`epoch` it returned to see only new errors). Or call
-  `gmod_wait_for {luaError: true}` to catch an error your action triggers.
-- **Lua runs inside a render hook.** Wrap world-changing calls (e.g. removing entities)
-  in `timer.Simple(0, function() ... end)` in `gmod_lua_run`.
+### What a launched game does differently
+
+- It runs with `-insecure`, so it cannot join VAC-secured servers. There is no option to
+  turn this off. Test servers need `-insecure` too if they are VAC-secured.
+- `connect` accepts only loopback and private network addresses.
+- `gmod_close` ends the process, so the game never saves its config. `quit` is refused.
+- It closes itself after 30 minutes without a command.
+- Each hidden game has its own desktop, so several can run side by side
+  (`allowMultiple`). Each agent session is connected to one game at a time.
 
 ## Development workflow
 
-- **Lua-only changes** (`bootstrap.lua`): edit, copy it next to `core.dll`, then call
-  `gmod_reload_agent` (or just reload — the agent is re-read on a menu→map switch). No
-  rebuild, no restart.
-- **Native changes** (`core.dll`): the DLL file is locked while loaded, and a clean
-  hot-unload isn't possible under the Windows loader lock. **Restart the game**, then
-  rebuild and `gmod_inject` again. (`injector.exe eject` exists but cannot fully
-  unload a running DLL.)
-- A `server/probe.mjs` / `server/verify_ingame.mjs` are included for quick checks.
+- **Lua-only changes** (`bootstrap.lua`): copy it next to `core.dll` and change map, or
+  send the `reload_bootstrap` method over the pipe.
+- **Native changes** (`core.dll`): the DLL is locked while loaded. Close the game, rebuild
+  and launch again.
+- **Server changes**: `npm run build`, then restart the MCP client.
 
 ## Branch & bitness
 
-Since the 64-bit update, Garry's Mod on Windows ships 64-bit on the **main branch**:
-the game runs as `gmod_win64.exe` in the install root (engine binaries in
-`bin/win64`), while the root `gmod.exe` is now the 32-bit build. No beta branch is
-needed.
+The injector launches `bin/win64/gmod.exe` (the `x86-64` beta branch) or, where that
+doesn't exist, `gmod_win64.exe` in the install root (the main branch). The game runs
+Chromium (CEF) helper processes that share its exe name; only the process that isn't a
+child of another game counts as a game.
 
-The injector looks for `gmod_win64.exe` (falling back to `gmod.exe`/`hl2.exe`, which
-also covers the old x86-64 beta's `bin/win64/gmod.exe`) and picks the process that has
-`lua_shared.dll` loaded. The game runs Chromium (CEF) helper subprocesses that share
-its exe name, and only the real game process hosts the engine.
-
-`core.dll` and `injector.exe` are **x64**, so they can't be injected into a 32-bit game.
-If the 32-bit `gmod.exe` is running, `gmod_status` reports `wrongBitness: true` and
-`gmod_inject` refuses with an explanation. Relaunch the default 64-bit build. A
-32-bit build of this project would need an x86 project platform (the code is
-otherwise bitness-agnostic). None is currently produced.
+`core.dll` and `injector.exe` are **x64**, so attaching to a 32-bit game is refused.
 
 ## Troubleshooting
 
-**Inject only once the game is at the main menu** (`gmod_status` → `running:true`).
-The injector refuses to target a still-loading process — injecting into an early/CEF
-subprocess that hasn't loaded `lua_shared.dll` yet can crash the launch.
+**Attaching fails with "still loading".** Wait until the game is at the main menu.
 
-**`gmod_screenshot` returns an error / black frame.** Screenshots use `render.Capture`
-from the agent's `DrawOverlay` hook (after all HUD/VGUI painting, so menus are in the
-frame). It doesn't work at the **main menu** (no client render pass); the Escape menu
-is closed automatically before capturing. Use `gmod_dump_vgui` to inspect main-menu UI.
+**Screenshots and scripts fail at the main menu.** They need a loaded map. `gmod_panels`
+and `gmod_console` work there.
 
-**Tools return "lua interface not ready" right after a map load.** The client Lua
-state is recreated on `map`; the bridge re-resolves it and auto-reloads the agent
-within a frame or two — retry, or call `gmod_reload_agent`.
-
-> Design note: the pump never creates a Direct3D device. It drives the main thread via
-> a window subclass plus a `DrawOverlay` hook in the agent, so injection can't
-> destabilise the renderer.
+**A script ends with "the run was lost".** Changing map recreates the client Lua state.
+Use `gmod_wait_for` with `inGame` to wait across a map change.
 
 ## Safety & scope
 
-Intended for **single-player and your own servers**. Injecting into
-multiplayer servers with anti-cheat can get you banned — that's on you. The launcher
-warns but does not police it. Held inputs auto-expire (a dropped agent can't leave you
-walking into a wall forever), and `gmod_input_clear` releases everything.
+Intended for **single-player and your own servers**. `gmod_launch` and `gmod_console`
+refuse public addresses, but Lua runs unrestricted. Attaching injects into a game that may
+not be running with `-insecure`; joining a server with anti-cheat from it can get you
+banned. Held inputs expire on their own, and everything is released when a script ends.
 
 ## License
 

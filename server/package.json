@@ -1,7 +1,7 @@
 {
   "name": "gmod-mcp",
-  "version": "0.1.0",
-  "description": "MCP server that drives Garry's Mod by hooking the game directly (injected DLL: Lua bridge, D3D9 screenshots, engine-level input) — no OS mouse/keyboard hijacking, no RCON.",
+  "version": "0.2.0",
+  "description": "MCP server that launches Garry's Mod for testing and drives it through an injected DLL: Lua, screenshots, Derma, mouse and keyboard, without touching the user's screen, mouse or settings.",
   "type": "module",
   "bin": {
     "gmod-mcp": "dist/index.js"

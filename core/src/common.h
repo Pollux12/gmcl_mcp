@@ -8,7 +8,7 @@
 #include <string>
 #include <cstdio>
 
-#define GMOD_MCP_VERSION "0.1.0"
+#define GMOD_MCP_VERSION "0.2.0"
 
 // Named pipe the injected DLL listens on, suffixed with the game's process id; the
 // TypeScript MCP server connects here.
