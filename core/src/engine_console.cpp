@@ -51,8 +51,6 @@ namespace {
     }
 }
 
-bool EngineConsoleReady() { return Resolve() != nullptr; }
-
 bool RunEngineCommand(const char* command) {
     IVEngineClient* e = Resolve();
     if (!e || !command) return false;

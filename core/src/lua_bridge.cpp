@@ -1,6 +1,8 @@
 #include "lua_bridge.h"
 #include "common.h"
 #include "pump.h"
+#include "session.h"
+#include "virtual_input.h"
 
 #include "GarrysMod/Lua/LuaShared.h"
 #include "GarrysMod/Lua/LuaInterface.h"
@@ -109,11 +111,16 @@ bool LuaBridge::EnsureBootstrap() {
     std::string src;
     if (!ReadBootstrapSource(src)) return false;
 
-    // Expose the native command pump to Lua: _G._mcp_native_pump = NativePump.
-    // The agent's DrawOverlay hook calls this every frame to drain commands.
+    // _G._mcp_native = { pump, mouse, key, char, hidden }
     iface_->PushSpecial(SPECIAL_GLOB);
-    iface_->PushCFunction(&NativePump);
-    iface_->SetField(-2, "_mcp_native_pump");
+    iface_->CreateTable();
+    iface_->PushCFunction(&NativePump);  iface_->SetField(-2, "pump");
+    iface_->PushCFunction(&NativeMouse); iface_->SetField(-2, "mouse");
+    iface_->PushCFunction(&NativeKey);   iface_->SetField(-2, "key");
+    iface_->PushCFunction(&NativeChar);  iface_->SetField(-2, "char");
+    iface_->PushBool(CurrentSession() == Session::Hidden);
+    iface_->SetField(-2, "hidden");
+    iface_->SetField(-2, "_mcp_native");
     iface_->Pop(1);
 
     // run=true, printErrors=true, dontPushErrors=true, noReturns=true

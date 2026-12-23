@@ -149,21 +149,21 @@ end)
 
 ----------------------------------------------------------------------
 -- Command pump: drain native commands every frame, inside a render pass so
--- screenshots (render.Capture) work. _mcp_native_pump is a C function the DLL
+-- screenshots (render.Capture) work. _mcp_native.pump is a C function the DLL
 -- registers as a global before this script runs.
 ----------------------------------------------------------------------
 -- DrawOverlay runs after all VGUI/HUD painting, so render.Capture there sees the
 -- whole frame including menus. (PostRender runs *before* VGUI is drawn, so
 -- captures from it miss every panel.) PostRender is kept as a fallback in case
 -- another addon's DrawOverlay hook returns a value and stops ours being called.
-if _mcp_native_pump then
+if _mcp_native then
 	local lastOverlay = 0
 	hook.Add("DrawOverlay", "gmod_mcp_pump", function()
 		lastOverlay = SysTime()
-		_mcp_native_pump()
+		_mcp_native.pump()
 	end)
 	hook.Add("PostRender", "gmod_mcp_pump", function()
-		if SysTime() - lastOverlay > 0.25 then _mcp_native_pump() end
+		if SysTime() - lastOverlay > 0.25 then _mcp_native.pump() end
 	end)
 end
 

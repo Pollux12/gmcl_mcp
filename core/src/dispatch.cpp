@@ -3,6 +3,7 @@
 #include "lua_bridge.h"
 #include "console_log.h"
 #include "engine_console.h"
+#include "session.h"
 
 using nlohmann::json;
 
@@ -31,7 +32,8 @@ namespace {
 bool TryDispatchOffThread(const std::string& method, const json& params, json& out) {
     if (method == "ping") {
         out = json{{"ok", true}, {"result", {
-            {"pong", true},
+            {"launched", CurrentSession() != Session::Attached},
+            {"hidden", CurrentSession() == Session::Hidden},
             {"version", GMOD_MCP_VERSION},
             {"lua_ready", Lua().IsReady()},
             {"realm", Lua().RealmName()},

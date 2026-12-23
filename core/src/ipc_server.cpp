@@ -3,9 +3,9 @@
 #include "dispatch.h"
 #include "pump.h"
 #include "command_queue.h"
+#include "session.h"
 
 #include <thread>
-#include <atomic>
 #include <string>
 #include <future>
 
@@ -14,14 +14,6 @@ using nlohmann::json;
 namespace mcp {
 
 namespace {
-    // Heap-allocated and intentionally never destroyed: a global std::thread
-    // that is still joinable when the CRT runs static destructors at process
-    // exit calls std::terminate() -> abort(), crashing the game on close (the
-    // IPC thread is still blocked in ConnectNamedPipe then, and joining from
-    // DllMain is unsafe under the loader lock).
-    std::thread*      g_thread = nullptr;
-    std::atomic<bool> g_running{false};
-
     bool ReadN(HANDLE pipe, void* buf, DWORD n) {
         DWORD done = 0;
         auto* p = static_cast<char*>(buf);
@@ -63,6 +55,7 @@ namespace {
     json HandleRequest(const json& req) {
         int id = req.value("id", 0);
         std::string method = req.value("method", std::string());
+        if (method != "ping") TouchActivity();
         json params = req.contains("params") ? req["params"] : json::object();
         if (!params.is_object()) params = json::object();
 
@@ -84,7 +77,7 @@ namespace {
     }
 
     void ServeClient(HANDLE pipe) {
-        while (g_running.load()) {
+        for (;;) {
             std::string frame;
             if (!ReadFrame(pipe, frame)) return;
 
@@ -102,9 +95,10 @@ namespace {
 
     void ServerLoop() {
         MCP_LOG("IPC server thread started");
-        while (g_running.load()) {
+        const std::string name = GMOD_MCP_PIPE_PREFIX + std::to_string(GetCurrentProcessId());
+        for (;;) {
             HANDLE pipe = CreateNamedPipeA(
-                GMOD_MCP_PIPE_NAME,
+                name.c_str(),
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 PIPE_UNLIMITED_INSTANCES,
@@ -115,17 +109,11 @@ namespace {
                 continue;
             }
 
-            // Blocks until a client connects (or StopIpcServer pokes us with a
-            // throwaway connection).
+            // Blocks until a client connects.
             BOOL connected = ConnectNamedPipe(pipe, nullptr);
             if (!connected && GetLastError() != ERROR_PIPE_CONNECTED) {
                 CloseHandle(pipe);
                 continue;
-            }
-            if (!g_running.load()) {
-                DisconnectNamedPipe(pipe);
-                CloseHandle(pipe);
-                break;
             }
 
             // Serve each client on its own thread and immediately offer a new pipe
@@ -140,22 +128,13 @@ namespace {
                 CloseHandle(pipe);
             }).detach();
         }
-        MCP_LOG("IPC server thread stopping");
     }
 }
 
 void StartIpcServer() {
-    if (g_running.exchange(true)) return;
-    g_thread = new std::thread(ServerLoop);
-}
-
-void StopIpcServer() {
-    if (!g_running.exchange(false)) return;
-    // Wake a blocked ConnectNamedPipe by briefly connecting as a client.
-    HANDLE poke = CreateFileA(GMOD_MCP_PIPE_NAME, GENERIC_READ | GENERIC_WRITE,
-                              0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (poke != INVALID_HANDLE_VALUE) CloseHandle(poke);
-    if (g_thread && g_thread->joinable()) g_thread->join();
+    // Detached: a joinable thread still blocked in ConnectNamedPipe at process exit
+    // would call std::terminate from the CRT's static destructors.
+    std::thread(ServerLoop).detach();
 }
 
 } // namespace mcp

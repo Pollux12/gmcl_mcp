@@ -10,8 +10,9 @@
 
 #define GMOD_MCP_VERSION "0.1.0"
 
-// Named pipe the injected DLL listens on; the TypeScript MCP server connects here.
-#define GMOD_MCP_PIPE_NAME "\\\\.\\pipe\\gmod_mcp"
+// Named pipe the injected DLL listens on, suffixed with the game's process id; the
+// TypeScript MCP server connects here.
+#define GMOD_MCP_PIPE_PREFIX "\\\\.\\pipe\\gmod_mcp_"
 
 namespace mcp {
 

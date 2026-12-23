@@ -10,9 +10,6 @@
 
 namespace mcp {
 
-// True once IVEngineClient has been resolved from engine.dll.
-bool EngineConsoleReady();
-
 // Queue a console command for unrestricted execution. Returns false if the engine
 // interface could not be resolved.
 bool RunEngineCommand(const char* command);

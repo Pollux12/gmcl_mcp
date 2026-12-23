@@ -12,14 +12,13 @@ namespace mcp {
 
 struct ConsoleLine {
     uint64_t id;        // monotonically increasing
-    int severity;       // 0=msg 1=warning 2=assert 3=error 4=log
+    int severity;       // 0=msg 1=warning 2=assert 3=error
     std::string text;
 };
 
 // Installs the spew hook (idempotent). Safe to call once initialization order
 // allows tier0.dll to be present.
 bool InstallConsoleCapture();
-void RemoveConsoleCapture();
 
 // Returns up to `maxLines` most recent lines with id > sinceId, optionally
 // filtered by a case-insensitive substring and/or a minimum severity.

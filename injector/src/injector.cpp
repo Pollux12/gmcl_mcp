@@ -1,26 +1,29 @@
-// injector.cpp — launcher/injector for gmod-mcp (x64).
+// injector.cpp — native launcher for gmod-mcp (x64).
 //
-// Subcommands (machine-readable JSON on stdout):
-//   injector status [--name gmod_win64.exe] [--dll core.dll]
-//   injector inject [--name gmod_win64.exe] [--dll core.dll]
-//   injector eject  [--name gmod_win64.exe] [--dll core.dll]
+// Subcommands (one JSON object on stdout):
+//   injector list                            running games
+//   injector launch <hidden|visible> [args]  start a game with core.dll loaded first
+//   injector inject <pid>                    load core.dll into a running game
+//   injector close <pid>                     terminate a game
 //
-// Finds the Garry's Mod process, reports whether core.dll is loaded and whether
-// the IPC pipe answers, and performs LoadLibrary injection on demand. Must be the
-// same bitness as the target: x64, matching the 64-bit game (gmod_win64.exe).
+// Must be the same bitness as the target: x64, matching the 64-bit game.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <regex>
+#include <sstream>
 #include <string>
 #include <vector>
-#include <cstdio>
-#include <algorithm>
 
 namespace {
 
-const char* kPipeName = "\\\\.\\pipe\\gmod_mcp";
+const char* kDll = "core.dll";
+const wchar_t* kHiddenDesktop = L"gmod-mcp";
 
 std::string JsonEscape(const std::string& s) {
     std::string o;
@@ -37,266 +40,220 @@ std::string JsonEscape(const std::string& s) {
     return o;
 }
 
-void PrintJsonResult(bool ok, const std::string& fields, const std::string& error = "") {
-    std::string out = "{\"ok\":";
-    out += ok ? "true" : "false";
-    if (!fields.empty()) { out += ","; out += fields; }
-    if (!ok && !error.empty()) { out += ",\"error\":\""; out += JsonEscape(error); out += "\""; }
-    out += "}";
-    printf("%s\n", out.c_str());
+int Succeed(const std::string& fields) {
+    printf("{\"ok\":true%s%s}\n", fields.empty() ? "" : ",", fields.c_str());
+    return 0;
 }
 
-std::string LowerStr(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)tolower(c); });
-    return s;
+int Fail(const std::string& error) {
+    printf("{\"ok\":false,\"error\":\"%s\"}\n", JsonEscape(error).c_str());
+    return 1;
 }
 
-void* FindModule(DWORD pid, const std::string& moduleName); // fwd decl
-
-// True if `pid` is a native 64-bit process. A 32-bit process on 64-bit Windows
-// runs under WOW64. If the process can't be queried, assume 64-bit and let the
-// inject attempt report the failure.
-bool Is64BitProcess(DWORD pid) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return true;
-    BOOL wow64 = FALSE;
-    BOOL ok = IsWow64Process(h, &wow64);
-    CloseHandle(h);
-    return !(ok && wow64);
+std::wstring Widen(const std::string& s) {
+    const int n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring out(n, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, &out[0], n);
+    out.resize(n - 1);
+    return out;
 }
 
-struct GameProcess {
-    DWORD pid = 0;         // fully-loaded x64 game process (the only valid target)
-    DWORD pid32 = 0;       // fully-loaded 32-bit game process, if one was seen instead
-    std::string exe32;     // its exe name, for the error message
-};
-
-// Finds the real, fully-loaded game process. Since the 64-bit update, Garry's Mod
-// on Windows runs as gmod_win64.exe (x64) by default; gmod.exe is now the 32-bit
-// build. The game uses Chromium (CEF), which spawns helper subprocesses that
-// share the game's exe name. Only the real game process has lua_shared.dll
-// loaded. We REQUIRE that module — injecting into an early/CEF process during
-// startup can crash the launch. core.dll is x64, so a 32-bit game is recorded
-// separately (pid32) and never chosen as a target.
-GameProcess FindProcess(const std::vector<std::string>& names) {
-    GameProcess found;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return found;
-    PROCESSENTRY32 pe = {}; pe.dwSize = sizeof(pe);
-    if (Process32First(snap, &pe)) {
-        do {
-            std::string exe = LowerStr(pe.szExeFile);
-            bool nameMatch = false;
-            for (const auto& n : names) if (exe == LowerStr(n)) { nameMatch = true; break; }
-            if (!nameMatch || !FindModule(pe.th32ProcessID, "lua_shared.dll")) continue;
-            if (Is64BitProcess(pe.th32ProcessID)) {
-                found.pid = pe.th32ProcessID; // the engine/game process — the only safe target
-                break;
-            }
-            if (!found.pid32) { found.pid32 = pe.th32ProcessID; found.exe32 = pe.szExeFile; }
-        } while (Process32Next(snap, &pe));
-    }
-    CloseHandle(snap);
-    return found;
-}
-
-std::string WrongBitnessError(const GameProcess& gp) {
-    return "A 32-bit Garry's Mod (" + gp.exe32 + ") is running, but core.dll is x64. "
-           "Launch the 64-bit build instead (gmod_win64.exe - the default on Windows "
-           "since the 64-bit update), then retry";
-}
-
-// Returns base address of `moduleName` in process `pid`, or nullptr.
-void* FindModule(DWORD pid, const std::string& moduleName) {
-    void* base = nullptr;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-    if (snap == INVALID_HANDLE_VALUE) return nullptr;
-    MODULEENTRY32 me = {}; me.dwSize = sizeof(me);
-    std::string target = LowerStr(moduleName);
-    if (Module32First(snap, &me)) {
-        do {
-            if (LowerStr(me.szModule) == target) { base = me.modBaseAddr; break; }
-        } while (Module32Next(snap, &me));
-    }
-    CloseHandle(snap);
-    return base;
-}
-
-// True if any process with one of these names exists (even if not yet ready).
-bool AnyNamedProcess(const std::vector<std::string>& names) {
-    bool any = false;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-    PROCESSENTRY32 pe = {}; pe.dwSize = sizeof(pe);
-    if (Process32First(snap, &pe)) {
-        do {
-            std::string exe = LowerStr(pe.szExeFile);
-            for (const auto& n : names) if (exe == LowerStr(n)) { any = true; break; }
-        } while (!any && Process32Next(snap, &pe));
-    }
-    CloseHandle(snap);
-    return any;
-}
-
-bool PipeAlive() {
-    HANDLE h = CreateFileA(kPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(h);
-    return true;
+bool Exists(const std::string& path) {
+    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 std::string ExeDir() {
     char path[MAX_PATH];
     GetModuleFileNameA(nullptr, path, MAX_PATH);
     std::string p(path);
-    size_t slash = p.find_last_of("\\/");
-    return (slash == std::string::npos) ? "." : p.substr(0, slash);
+    return p.substr(0, p.find_last_of("\\/"));
 }
 
-bool Inject(DWORD pid, const std::string& dllPath, std::string& err) {
-    HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-                              PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
-                              FALSE, pid);
-    if (!proc) { err = "OpenProcess failed (run as admin?)"; return false; }
+bool HasModule(DWORD pid, const char* name) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    MODULEENTRY32 me = {};
+    me.dwSize = sizeof(me);
+    bool found = false;
+    for (BOOL ok = Module32First(snap, &me); ok && !found; ok = Module32Next(snap, &me))
+        found = _stricmp(me.szModule, name) == 0;
+    CloseHandle(snap);
+    return found;
+}
 
-    // Wide path bytes to write into the target.
-    std::wstring wpath(dllPath.begin(), dllPath.end());
-    SIZE_T bytes = (wpath.size() + 1) * sizeof(wchar_t);
+std::vector<PROCESSENTRY32> Processes() {
+    std::vector<PROCESSENTRY32> out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32 pe = {};
+    pe.dwSize = sizeof(pe);
+    for (BOOL ok = Process32First(snap, &pe); ok; ok = Process32Next(snap, &pe)) out.push_back(pe);
+    CloseHandle(snap);
+    return out;
+}
 
-    void* remote = VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remote) { err = "VirtualAllocEx failed"; CloseHandle(proc); return false; }
+bool IsGameName(const char* exe) {
+    return _stricmp(exe, "gmod.exe") == 0 || _stricmp(exe, "gmod_win64.exe") == 0;
+}
 
-    if (!WriteProcessMemory(proc, remote, wpath.c_str(), bytes, nullptr)) {
-        err = "WriteProcessMemory failed";
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-        CloseHandle(proc);
-        return false;
+// The game's Chromium helpers share its exe name, so only processes started by
+// something other than the game itself count.
+std::vector<PROCESSENTRY32> Games() {
+    const auto all = Processes();
+    std::vector<PROCESSENTRY32> games;
+    for (const auto& p : all) {
+        if (!IsGameName(p.szExeFile)) continue;
+        bool helper = false;
+        for (const auto& parent : all)
+            helper |= parent.th32ProcessID == p.th32ParentProcessID && IsGameName(parent.szExeFile);
+        if (!helper) games.push_back(p);
+    }
+    return games;
+}
+
+bool IsGame(DWORD pid) {
+    for (const auto& game : Games())
+        if (game.th32ProcessID == pid) return true;
+    return false;
+}
+
+bool Is64Bit(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return true;
+    BOOL wow64 = FALSE;
+    const BOOL ok = IsWow64Process(h, &wow64);
+    CloseHandle(h);
+    return !(ok && wow64);
+}
+
+std::string SteamDir() {
+    char path[MAX_PATH] = {};
+    DWORD size = sizeof(path);
+    RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath", RRF_RT_REG_SZ, nullptr, path, &size);
+    return path;
+}
+
+// GMOD_PATH, or the Steam library that has Garry's Mod (app 4000) installed.
+std::string FindGameDir() {
+    if (const char* env = getenv("GMOD_PATH")) return env;
+    std::ifstream file(SteamDir() + "\\steamapps\\libraryfolders.vdf");
+    std::stringstream text;
+    text << file.rdbuf();
+    const std::string vdf = text.str();
+    const std::regex pathEntry("\"path\"\\s+\"([^\"]+)\"");
+    for (std::sregex_iterator it(vdf.begin(), vdf.end(), pathEntry), end; it != end; ++it) {
+        const std::string library = std::regex_replace((*it)[1].str(), std::regex("\\\\\\\\"), "\\");
+        if (Exists(library + "\\steamapps\\appmanifest_4000.acf")) return library + "\\steamapps\\common\\GarrysMod";
+    }
+    return "";
+}
+
+bool LoadDll(HANDLE process, std::string& err) {
+    const std::wstring path = Widen(ExeDir() + "\\" + kDll);
+    const SIZE_T bytes = (path.size() + 1) * sizeof(wchar_t);
+    void* remote = VirtualAllocEx(process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote) { err = "VirtualAllocEx failed"; return false; }
+
+    DWORD module = 0; // low 32 bits of the HMODULE on success
+    if (WriteProcessMemory(process, remote, path.c_str(), bytes, nullptr)) {
+        auto loadLibrary = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
+        if (HANDLE thread = CreateRemoteThread(process, nullptr, 0, loadLibrary, remote, 0, nullptr)) {
+            WaitForSingleObject(thread, 10000);
+            GetExitCodeThread(thread, &module);
+            CloseHandle(thread);
+        }
+    }
+    VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+    if (!module) err = "could not load core.dll into the game";
+    return module != 0;
+}
+
+int List() {
+    std::string games;
+    for (const auto& game : Games()) {
+        if (!games.empty()) games += ",";
+        const DWORD pid = game.th32ProcessID;
+        games += "{\"pid\":" + std::to_string(pid) +
+                 ",\"injected\":" + (HasModule(pid, kDll) ? "true" : "false") + "}";
+    }
+    return Succeed("\"games\":[" + games + "]");
+}
+
+int Launch(bool hidden, const std::string& args) {
+    bool steam = false;
+    for (const auto& p : Processes()) steam |= _stricmp(p.szExeFile, "steam.exe") == 0;
+    if (!steam) return Fail("Steam is not running");
+
+    const std::string dir = FindGameDir();
+    if (dir.empty()) return Fail("Garry's Mod install not found; set GMOD_PATH to its folder");
+    std::string exe = dir + "\\bin\\win64\\gmod.exe";
+    if (!Exists(exe)) exe = dir + "\\gmod_win64.exe";
+    if (!Exists(exe)) return Fail("no 64-bit Garry's Mod executable in " + dir);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    std::wstring desktop = kHiddenDesktop;
+    if (hidden) {
+        // Held until this process exits, by which time the game has joined it.
+        if (!CreateDesktopW(kHiddenDesktop, nullptr, nullptr, 0, GENERIC_ALL, nullptr))
+            return Fail("could not create the hidden desktop");
+        si.lpDesktop = &desktop[0];
     }
 
-    auto loadLib = reinterpret_cast<LPTHREAD_START_ROUTINE>(
-        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
-    if (!loadLib) { err = "LoadLibraryW resolve failed"; VirtualFreeEx(proc, remote, 0, MEM_RELEASE); CloseHandle(proc); return false; }
+    SetEnvironmentVariableA("GMOD_MCP_SESSION", hidden ? "hidden" : "visible");
+    std::wstring command = Widen("\"" + exe + "\" " + args);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, &command[0], nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr,
+                        Widen(dir).c_str(), &si, &pi))
+        return Fail("could not start " + exe);
 
-    HANDLE thread = CreateRemoteThread(proc, nullptr, 0, loadLib, remote, 0, nullptr);
-    if (!thread) {
-        err = "CreateRemoteThread failed";
-        VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-        CloseHandle(proc);
-        return false;
+    const std::string eventName = "gmod_mcp_ready_" + std::to_string(pi.dwProcessId);
+    HANDLE hooksReady = CreateEventA(nullptr, TRUE, FALSE, eventName.c_str());
+    std::string err;
+    if (LoadDll(pi.hProcess, err) && WaitForSingleObject(hooksReady, 10000) != WAIT_OBJECT_0)
+        err = "core.dll did not install its hooks; the game was not started";
+    if (!err.empty()) {
+        TerminateProcess(pi.hProcess, 1);
+        return Fail(err);
     }
-
-    WaitForSingleObject(thread, 10000);
-    DWORD exitCode = 0;
-    GetExitCodeThread(thread, &exitCode); // low 32 bits of the HMODULE on success
-
-    CloseHandle(thread);
-    VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
-    CloseHandle(proc);
-
-    if (exitCode == 0) { err = "LoadLibraryW returned NULL in target (bad DLL path/bitness?)"; return false; }
-    return true;
+    ResumeThread(pi.hThread);
+    return Succeed("\"pid\":" + std::to_string(pi.dwProcessId));
 }
 
-bool Eject(DWORD pid, void* moduleBase, std::string& err) {
-    HANDLE proc = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-                              PROCESS_VM_OPERATION, FALSE, pid);
-    if (!proc) { err = "OpenProcess failed"; return false; }
-    auto freeLib = reinterpret_cast<LPTHREAD_START_ROUTINE>(
-        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "FreeLibrary"));
-    HANDLE thread = CreateRemoteThread(proc, nullptr, 0, freeLib, moduleBase, 0, nullptr);
-    if (!thread) { err = "CreateRemoteThread(FreeLibrary) failed"; CloseHandle(proc); return false; }
-    WaitForSingleObject(thread, 10000);
-    CloseHandle(thread);
-    CloseHandle(proc);
-    return true;
+int Inject(DWORD pid) {
+    if (!IsGame(pid)) return Fail("process " + std::to_string(pid) + " is not a running Garry's Mod");
+    if (HasModule(pid, kDll)) return Succeed("");
+    if (!Is64Bit(pid)) return Fail("this Garry's Mod is 32-bit; core.dll needs the 64-bit game");
+    if (!HasModule(pid, "lua_shared.dll")) return Fail("Garry's Mod is still loading; wait for the main menu");
+    HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
+                                 PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
+    if (!process) return Fail("could not open the game process (is it running as administrator?)");
+    std::string err;
+    const bool ok = LoadDll(process, err);
+    CloseHandle(process);
+    return ok ? Succeed("") : Fail(err);
 }
 
-std::string GetOpt(int argc, char** argv, const std::string& flag, const std::string& def) {
-    for (int i = 2; i < argc - 1; ++i)
-        if (flag == argv[i]) return argv[i + 1];
-    return def;
+int Close(DWORD pid) {
+    if (!IsGame(pid)) return Fail("process " + std::to_string(pid) + " is not a running Garry's Mod");
+    HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+    if (!process) return Fail("could not open the game process");
+    const BOOL ok = TerminateProcess(process, 0);
+    WaitForSingleObject(process, 5000);
+    CloseHandle(process);
+    return ok ? Succeed("") : Fail("could not terminate the game");
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        PrintJsonResult(false, "", "usage: injector <status|inject|eject> [--name gmod_win64.exe] [--dll core.dll]");
-        return 2;
-    }
-
-    std::string cmd = argv[1];
-    std::string procName = GetOpt(argc, argv, "--name", "gmod_win64.exe");
-    std::string dllPath = GetOpt(argc, argv, "--dll", ExeDir() + "\\core.dll");
-
-    // Derive the DLL basename for module enumeration.
-    std::string dllName = dllPath;
-    size_t s = dllName.find_last_of("\\/");
-    if (s != std::string::npos) dllName = dllName.substr(s + 1);
-
-    // gmod_win64.exe is the x64 game since the 64-bit update. gmod.exe (32-bit
-    // build, or the old x86-64 beta's bin/win64/gmod.exe) and hl2.exe are still
-    // matched; FindProcess filters out anything that isn't 64-bit.
-    std::vector<std::string> names = { procName, "gmod_win64.exe", "gmod.exe", "hl2.exe" };
-    GameProcess gp = FindProcess(names);
-    DWORD pid = gp.pid;
-    bool wrongBitness = !pid && gp.pid32 != 0;
-
-    if (cmd == "status") {
-        bool running = pid != 0;                 // ready = x64 and has lua_shared loaded
-        bool loading = !running && !wrongBitness && AnyNamedProcess(names);
-        void* mod = running ? FindModule(pid, dllName) : nullptr;
-        bool injected = mod != nullptr;
-        bool pipe = PipeAlive();
-        char fields[320];
-        _snprintf_s(fields, sizeof(fields), _TRUNCATE,
-                    "\"running\":%s,\"loading\":%s,\"pid\":%lu,\"injected\":%s,\"pipeAlive\":%s",
-                    running ? "true" : "false", loading ? "true" : "false", pid,
-                    injected ? "true" : "false", pipe ? "true" : "false");
-        std::string out = fields;
-        if (wrongBitness)
-            out += ",\"wrongBitness\":true,\"note\":\"" + JsonEscape(WrongBitnessError(gp)) + "\"";
-        PrintJsonResult(true, out);
-        return 0;
-    }
-
-    if (cmd == "inject") {
-        if (!pid) {
-            if (wrongBitness)
-                PrintJsonResult(false, "\"wrongBitness\":true", WrongBitnessError(gp));
-            else if (AnyNamedProcess(names))
-                PrintJsonResult(false, "\"loading\":true",
-                                "Garry's Mod is still loading (lua_shared not up yet) - wait for the main menu, then retry");
-            else
-                PrintJsonResult(false, "", "Garry's Mod is not running");
-            return 1;
-        }
-        if (FindModule(pid, dllName)) {
-            PrintJsonResult(true, "\"alreadyInjected\":true");
-            return 0;
-        }
-        // Verify the DLL exists before we try.
-        if (GetFileAttributesA(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            PrintJsonResult(false, "", "DLL not found: " + dllPath);
-            return 1;
-        }
-        std::string err;
-        if (!Inject(pid, dllPath, err)) { PrintJsonResult(false, "", err); return 1; }
-        PrintJsonResult(true, "\"injected\":true");
-        return 0;
-    }
-
-    if (cmd == "eject") {
-        if (!pid) { PrintJsonResult(false, "", "Garry's Mod is not running"); return 1; }
-        void* mod = FindModule(pid, dllName);
-        if (!mod) { PrintJsonResult(true, "\"injected\":false"); return 0; }
-        std::string err;
-        if (!Eject(pid, mod, err)) { PrintJsonResult(false, "", err); return 1; }
-        PrintJsonResult(true, "\"ejected\":true");
-        return 0;
-    }
-
-    PrintJsonResult(false, "", "unknown command: " + cmd);
-    return 2;
+    const std::string cmd = argc > 1 ? argv[1] : "";
+    const std::string arg = argc > 2 ? argv[2] : "";
+    if (cmd == "list") return List();
+    if (cmd == "launch" && (arg == "hidden" || arg == "visible"))
+        return Launch(arg == "hidden", argc > 3 ? argv[3] : "");
+    if (cmd == "inject" && !arg.empty()) return Inject(strtoul(arg.c_str(), nullptr, 10));
+    if (cmd == "close" && !arg.empty()) return Close(strtoul(arg.c_str(), nullptr, 10));
+    return Fail("usage: injector <list | launch hidden|visible [args] | inject pid | close pid>");
 }

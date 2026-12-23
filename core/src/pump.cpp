@@ -5,6 +5,8 @@
 #include "lua_bridge.h"
 #include "console_log.h"
 
+#include <cstring>
+
 namespace mcp {
 
 namespace {
@@ -16,7 +18,9 @@ namespace {
         auto* ctx = reinterpret_cast<EnumCtx*>(lp);
         DWORD pid = 0;
         GetWindowThreadProcessId(h, &pid);
-        if (pid == ctx->pid && GetWindow(h, GW_OWNER) == nullptr && IsWindowVisible(h)) {
+        char cls[16] = {};
+        GetClassNameA(h, cls, sizeof(cls));
+        if (pid == ctx->pid && strcmp(cls, "Valve001") == 0) {
             ctx->hwnd = h;
             return FALSE;
         }
@@ -24,8 +28,6 @@ namespace {
     }
 
     HWND FindGameWindow() {
-        HWND w = FindWindowA("Valve001", nullptr);
-        if (w) return w;
         EnumCtx ctx{ GetCurrentProcessId(), nullptr };
         EnumWindows(&EnumWndProc, reinterpret_cast<LPARAM>(&ctx));
         return ctx.hwnd;
@@ -56,20 +58,14 @@ namespace {
 bool InstallPump() {
     if (g_window) return true;
     g_window = FindGameWindow();
-    if (!g_window) { MCP_ERR("game window not found; pump not installed"); return false; }
+    if (!g_window) return false;
     g_origWndProc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrA(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&PumpWndProc)));
     MCP_LOG("pump installed (window subclass, no D3D device)");
     return true;
 }
 
-void RemovePump() {
-    if (g_window && g_origWndProc) {
-        SetWindowLongPtrA(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origWndProc));
-        g_window = nullptr;
-        g_origWndProc = nullptr;
-    }
-}
+HWND GameWindow() { return g_window; }
 
 void WakePump() {
     if (g_window) PostMessageA(g_window, WM_NULL, 0, 0);

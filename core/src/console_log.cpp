@@ -10,21 +10,51 @@ namespace mcp {
 
 namespace {
     constexpr size_t kMaxLines = 4000;
+    constexpr int kSeverityError = 3;
 
     std::mutex g_mutex;
     std::deque<ConsoleLine> g_lines;
     uint64_t g_nextId = 1;
     bool g_installed = false;
 
-    void PushLine(int severity, const char* msg) {
-        if (!msg) return;
-        std::string text(msg);
-        // Trim a single trailing CR/LF (LoggingSystem messages usually end with \n).
+    void AddLine(int severity, std::string text) {
         while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+        text.erase(0, text.find_first_not_of("\r\n"));
         if (text.empty()) return;
         std::lock_guard<std::mutex> lk(g_mutex);
         g_lines.push_back(ConsoleLine{ g_nextId++, severity, std::move(text) });
         while (g_lines.size() > kMaxLines) g_lines.pop_front();
+    }
+
+    // The engine reports Lua errors as ordinary messages: one chunk holding the
+    // message and a numbered stack.
+    bool IsLuaError(const std::string& chunk) {
+        return chunk.find("[ERROR] ") != std::string::npos || chunk.find("\n  1. ") != std::string::npos;
+    }
+
+    // Prints arrive in pieces (one per argument or colour), so text is held until
+    // its line ends.
+    void PushText(int severity, const char* msg) {
+        if (!msg) return;
+        thread_local std::string pending;
+        thread_local int pendingSeverity = 0;
+
+        std::string chunk(msg);
+        if (IsLuaError(chunk)) {
+            AddLine(pendingSeverity, std::move(pending));
+            pending.clear();
+            pendingSeverity = 0;
+            AddLine(kSeverityError, std::move(chunk));
+            return;
+        }
+        pendingSeverity = std::max(pendingSeverity, severity);
+        pending += chunk;
+        size_t end;
+        while ((end = pending.find('\n')) != std::string::npos) {
+            AddLine(pendingSeverity, pending.substr(0, end));
+            pending.erase(0, end + 1);
+        }
+        if (pending.empty()) pendingSeverity = 0;
     }
 
     // --- tier0 LoggingSystem (old x86-64 beta branch) ---------------------------
@@ -45,7 +75,7 @@ namespace {
     struct McpLoggingListener : public ILoggingListener {
         void Log(const LoggingContext_t* ctx, const char* message) override {
             int sev = ctx ? ctx->m_Severity : 0;
-            PushLine(sev, message);
+            PushText(sev, message);
         }
     };
     McpLoggingListener g_listener;
@@ -69,7 +99,7 @@ namespace {
     SpewOutputFunc_t g_originalSpew = nullptr;
 
     SpewRetval_t SpewHook(SpewType_t type, const char* msg) {
-        PushLine(static_cast<int>(type), msg);
+        PushText(type == SPEW_LOG ? SPEW_MESSAGE : static_cast<int>(type), msg);
         if (g_originalSpew) return g_originalSpew(type, msg);
         return SPEW_CONTINUE;
     }
@@ -103,12 +133,6 @@ bool InstallConsoleCapture() {
     }
     MCP_ERR("no supported tier0 logging entry point found");
     return false;
-}
-
-void RemoveConsoleCapture() {
-    // LoggingSystem has no clean per-listener unregister, and we never safely
-    // unload from the loader anyway — leave the listener in place.
-    g_installed = false;
 }
 
 std::vector<ConsoleLine> ReadConsole(uint64_t sinceId, int maxLines,
