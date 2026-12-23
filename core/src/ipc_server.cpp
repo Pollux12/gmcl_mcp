@@ -68,7 +68,7 @@ namespace {
                 env = fut.get();
             } else {
                 env = json{{"ok", false},
-                           {"error", "timeout waiting for game main thread (is it rendering?)"}};
+                           {"error", "the game is busy, probably loading; try again shortly"}};
             }
         }
 

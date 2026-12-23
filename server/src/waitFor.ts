@@ -14,6 +14,8 @@ export interface WaitArgs {
   inGame?: boolean;
   /** Internal: the realm to be ready in. */
   ready?: "menu" | "client" | "any";
+  /** Internal: with `ready`, a new console line that means it will never happen. */
+  failOn?: RegExp;
   timeoutMs?: number;
   pollMs?: number;
 }
@@ -31,7 +33,7 @@ export interface WaitResult {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // One poll's outcome: matched (with detail), not yet, or a transient error.
-type Poll = { done: true; detail: unknown } | { done: false; error?: string };
+type Poll = { done: true; detail: unknown } | { done: false; error?: string; final?: boolean };
 
 // A condition: an optional setup (baseline) and a poll step.
 interface Condition {
@@ -52,7 +54,7 @@ export function validateWaitArgs(a: WaitArgs): string | null {
 }
 
 export async function waitFor(ipc: GmodIpc, a: WaitArgs): Promise<WaitResult> {
-  const timeoutMs = Math.min(Math.max(a.timeoutMs ?? 10000, 0), 120000);
+  const timeoutMs = Math.min(Math.max(a.timeoutMs ?? 10000, 0), 300000);
   const pollMs = Math.min(Math.max(a.pollMs ?? 100, 20), 5000);
   const start = Date.now();
   const deadline = start + timeoutMs;
@@ -85,6 +87,7 @@ export async function waitFor(ipc: GmodIpc, a: WaitArgs): Promise<WaitResult> {
         return { matched: true, condition: cond.name, elapsedMs: Date.now() - start, polls, detail: p.detail };
       }
       if (p.error) lastError = p.error;
+      if (p.final) return { matched: false, condition: cond.name, elapsedMs: Date.now() - start, polls, lastError };
     } catch (e: any) {
       const msg = String(e?.message ?? e);
       // A request cut short by the wait's own deadline isn't a real failure;
@@ -99,6 +102,26 @@ export async function waitFor(ipc: GmodIpc, a: WaitArgs): Promise<WaitResult> {
     }
     await sleep(Math.min(pollMs, Math.max(0, remaining() - 50)));
   }
+}
+
+// Finds console lines printed after setup() that match.
+function consoleWatch(re: RegExp, req: (method: string, params?: Record<string, unknown>) => Promise<Envelope>) {
+  let since = 0;
+  const read = async (params: Record<string, unknown>) => {
+    const env = await req("console_log", params);
+    if (!env.ok) throw new Error(env.error ?? "console_log failed");
+    return env.result as { lines: { id: number; severity: number; text: string }[]; nextId: number };
+  };
+  return {
+    setup: async () => {
+      since = (await read({ lines: 1 })).nextId - 1;
+    },
+    next: async () => {
+      const { lines } = await read({ sinceId: since, lines: 4000 });
+      since = lines.at(-1)?.id ?? since;
+      return lines.find((l) => re.test(l.text));
+    },
+  };
 }
 
 function buildCondition(
@@ -119,25 +142,13 @@ function buildCondition(
   }
 
   if (a.console !== undefined) {
-    const re = new RegExp(a.console, "i");
-    let since = 0;
+    const watch = consoleWatch(new RegExp(a.console, "i"), req);
     return {
       name: `console: /${a.console}/i`,
-      // Baseline: only lines printed after the wait started count.
-      setup: async () => {
-        const env = await req("console_log", { lines: 1 });
-        if (!env.ok) throw new Error(env.error ?? "console_log failed");
-        since = Math.max(0, (env.result?.nextId ?? 1) - 1);
-      },
+      setup: watch.setup,
       poll: async () => {
-        const env = await req("console_log", { sinceId: since, lines: 4000 });
-        if (!env.ok) return { done: false, error: env.error };
-        const lines: { id: number; severity: number; text: string }[] = env.result?.lines ?? [];
-        for (const l of lines) {
-          if (re.test(l.text)) return { done: true, detail: { line: l } };
-          since = Math.max(since, l.id);
-        }
-        return { done: false };
+        const line = await watch.next();
+        return line ? { done: true, detail: { line } } : { done: false };
       },
     };
   }
@@ -196,9 +207,13 @@ function buildCondition(
   }
 
   const wanted = a.ready ?? "client";
+  const failure = a.failOn && consoleWatch(a.failOn, req);
   return {
     name: a.inGame ? "inGame" : `ready: ${wanted}`,
+    setup: failure?.setup,
     poll: async () => {
+      const failed = await failure?.next();
+      if (failed) return { done: false, error: failed.text, final: true };
       const { result, error } = unwrap(await req("ready"));
       if (error) return { done: false, error };
       if (wanted !== "any" && result.realm !== wanted) return { done: false, error: `the game is in the ${result.realm} realm` };

@@ -66,11 +66,13 @@ export function assertAllowedCommand(line: string) {
   }
 }
 
+const LOAD_FAILED = /^Disconnected: |^map load failed/i;
+
 async function waitUntilReady(ipc: GmodIpc, realm: "menu" | "client", timeoutMs: number) {
-  const result = await waitFor(ipc, { ready: realm, timeoutMs });
+  const result = await waitFor(ipc, { ready: realm, timeoutMs, failOn: realm === "client" ? LOAD_FAILED : undefined });
   if (!result.matched) {
     const place = realm === "menu" ? "the main menu" : "a map";
-    throw new Error(`The game did not reach ${place} within ${timeoutMs / 1000}s: ${result.lastError ?? "still loading"}`);
+    throw new Error(`The game did not reach ${place} after ${Math.round(result.elapsedMs / 1000)}s: ${result.lastError ?? "still loading"}`);
   }
   return result.detail;
 }
@@ -88,7 +90,8 @@ export async function launch(options: LaunchOptions) {
   const args = [
     "-multirun -insecure -windowed -w 1920 -h 1080 +fps_max 60 +fps_max_menu 60",
     options.workshop ? "" : "-noworkshop",
-    options.visible ? "" : "+volume 0",
+    // Raw input would mix the watching user's mouse into the agent's aim.
+    options.visible ? "+m_rawinput 0" : "+volume 0",
   ].join(" ");
   const pid = await injector.launch(!options.visible, args);
   const ipc = new GmodIpc(pid);
@@ -97,8 +100,10 @@ export async function launch(options: LaunchOptions) {
     if (options.map || options.connect) {
       // Two slots make this a multiplayer game: singleplayer skips client prediction.
       const command = options.map ? `maxplayers 2; map ${options.map}` : `connect ${options.connect}`;
-      await ipc.request("console_command", { command });
-      detail = await waitUntilReady(ipc, "client", 120000);
+      [detail] = await Promise.all([
+        waitUntilReady(ipc, "client", 300000),
+        ipc.request("console_command", { command }),
+      ]);
     }
     current?.ipc.close();
     current = { pid, ipc, launched: true };
@@ -113,7 +118,7 @@ export async function launch(options: LaunchOptions) {
 export async function attach(pid: number) {
   await injector.inject(pid);
   const ipc = new GmodIpc(pid);
-  const result = await waitFor(ipc, { ready: "any", timeoutMs: 15000 });
+  const result = await waitFor(ipc, { ready: "any", timeoutMs: 60000 });
   if (!result.matched) throw new Error(`Could not connect to process ${pid}: ${result.lastError ?? "no response"}`);
   const { result: ping } = await ipc.request("ping");
   current?.ipc.close();
