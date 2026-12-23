@@ -23,7 +23,6 @@
 namespace {
 
 const char* kDll = "core.dll";
-const wchar_t* kHiddenDesktop = L"gmod-mcp";
 
 std::string JsonEscape(const std::string& s) {
     std::string o;
@@ -193,10 +192,12 @@ int Launch(bool hidden, const std::string& args) {
 
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
-    std::wstring desktop = kHiddenDesktop;
+    // One desktop per game: a starting Source game tells the others on its desktop to
+    // release their video memory, which crashes any that are loading a map.
+    std::wstring desktop = L"gmod-mcp-" + std::to_wstring(GetCurrentProcessId());
     if (hidden) {
         // Held until this process exits, by which time the game has joined it.
-        if (!CreateDesktopW(kHiddenDesktop, nullptr, nullptr, 0, GENERIC_ALL, nullptr))
+        if (!CreateDesktopW(desktop.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr))
             return Fail("could not create the hidden desktop");
         si.lpDesktop = &desktop[0];
     }

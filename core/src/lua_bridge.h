@@ -8,6 +8,7 @@
 
 #include <string>
 
+struct lua_State;
 namespace GarrysMod { namespace Lua { class ILuaInterface; class ILuaShared; } }
 
 namespace mcp {
@@ -20,6 +21,9 @@ public:
     bool TryResolve();
 
     bool IsReady() const { return iface_ != nullptr; }
+
+    // Whether `L` belongs to the interface currently bridged into.
+    bool Owns(lua_State* L) const;
 
     // "client", "menu", or "none" — which realm we bridged into.
     const char* RealmName() const;

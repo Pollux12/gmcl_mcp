@@ -4,6 +4,7 @@
 #include "session.h"
 #include "virtual_input.h"
 
+#include "GarrysMod/Lua/Interface.h"
 #include "GarrysMod/Lua/LuaShared.h"
 #include "GarrysMod/Lua/LuaInterface.h"
 #include "GarrysMod/Lua/Types.h"
@@ -96,6 +97,8 @@ bool LuaBridge::TryResolve() {
     iface_ = nullptr; realm_ = -1; bootstrapped_ = false;
     return false;
 }
+
+bool LuaBridge::Owns(lua_State* L) const { return static_cast<void*>(L->luabase) == iface_; }
 
 const char* LuaBridge::RealmName() const {
     using namespace GarrysMod::Lua;

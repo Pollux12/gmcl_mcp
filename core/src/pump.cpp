@@ -38,19 +38,10 @@ namespace {
     // state. After a map load (new client state) this re-resolves and reloads the
     // agent, which re-registers the DrawOverlay pump hook.
     LRESULT CALLBACK PumpWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
-        if (Lua().TryResolve())
-            Lua().EnsureBootstrap();
-        InstallConsoleCapture();
-
-        // In the client realm the agent's DrawOverlay hook drains the queue (a
-        // render context, needed for screenshots). At the main menu there is no
-        // client render pass, so drain here instead — enough for console_command
-        // (e.g. `map` to start a game) and lua/state queries. Draining in only one
-        // place per realm avoids a screenshot being consumed outside a render pass.
-        const char* realm = Lua().RealmName();
-        if (realm && realm[0] == 'm') // "menu"
-            NativePump(nullptr);
-
+        // Console capture waits for the agent: the engine discards listeners
+        // registered before its menu state exists.
+        if (Lua().TryResolve() && Lua().EnsureBootstrap())
+            InstallConsoleCapture();
         return CallWindowProcA(g_origWndProc, h, msg, w, l);
     }
 }
@@ -71,9 +62,11 @@ void WakePump() {
     if (g_window) PostMessageA(g_window, WM_NULL, 0, 0);
 }
 
-int NativePump(lua_State* /*L*/) {
-    // Called from the agent's DrawOverlay hook (a render context, so the screenshot
-    // handler's render.Capture works). Runs on the main thread.
+int NativePump(lua_State* L) {
+    // The menu state keeps drawing while a map is loaded, so its agent calls this
+    // too, even while the client state is being destroyed. Only the agent in the
+    // live state may run commands.
+    if (!Lua().TryResolve() || !Lua().Owns(L)) return 0;
     Queue().Drain([](Command& cmd) {
         nlohmann::json env = DispatchMainThread(cmd.method, cmd.params);
         cmd.promise.set_value(std::move(env));

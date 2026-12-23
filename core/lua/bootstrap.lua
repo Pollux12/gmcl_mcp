@@ -1147,8 +1147,6 @@ end
 function METHODS.poll(args)
 	local run = MCP.runs.active[args.run]
 	if not run then return { finished = true, error = "the run was lost: the map changed while it was in progress" } end
-	-- The main menu has no per-frame hooks to step runs.
-	if MENU_DLL then stepRuns() end
 	if not run.finished then return { finished = false } end
 	MCP.runs.active[args.run] = nil
 	return { finished = true, output = table.concat(run.output, "\n"), returns = run.returns, error = run.error,
