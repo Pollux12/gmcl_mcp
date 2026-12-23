@@ -12,6 +12,8 @@ export interface WaitArgs {
   hook?: string;
   luaError?: boolean;
   inGame?: boolean;
+  /** Internal: the realm to be ready in. */
+  ready?: "menu" | "client" | "any";
   timeoutMs?: number;
   pollMs?: number;
 }
@@ -193,18 +195,15 @@ function buildCondition(
     };
   }
 
-  // inGame: client realm, agent loaded, and a valid local player.
+  const wanted = a.ready ?? "client";
   return {
-    name: "inGame",
+    name: a.inGame ? "inGame" : `ready: ${wanted}`,
     poll: async () => {
-      const ping = await req("ping");
-      if (!ping.ok) return { done: false, error: ping.error };
-      const p = ping.result ?? {};
-      if (p.realm !== "client" || !p.bootstrapped) return { done: false, error: `realm=${p.realm} bootstrapped=${p.bootstrapped}` };
-      const { result, error } = unwrap(await req("get_state", { maxEntities: 0 }));
+      const { result, error } = unwrap(await req("ready"));
       if (error) return { done: false, error };
-      if (result.loading || !result.player) return { done: false, error: "loading" };
-      return { done: true, detail: { map: result.map, player: result.player?.name } };
+      if (wanted !== "any" && result.realm !== wanted) return { done: false, error: `the game is in the ${result.realm} realm` };
+      if (!result.ready) return { done: false, error: "still loading" };
+      return { done: true, detail: result.realm === "menu" ? { at: "main menu" } : { map: result.map, player: result.player } };
     },
   };
 }

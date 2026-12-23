@@ -1,392 +1,299 @@
 #!/usr/bin/env node
-// index.ts — gmod-mcp MCP server entry point.
+// index.ts — gmod-mcp MCP server entry point: the tools and how results are shown.
 //
-// Exposes tools that drive Garry's Mod by talking to the injected core.dll over a
-// named pipe (Lua execution, structured state, D3D9 screenshots, engine-level
-// input, VGUI introspection, console logs) plus status/inject via the native
-// launcher. No OS mouse/keyboard hijacking, no RCON.
+// In-game tools (mouse, keyboard, player, screenshot, panels) and Lua scripts are all
+// "runs" in the injected agent (core/lua/bootstrap.lua): started here, then polled.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { GmodIpc, Envelope } from "./ipc.js";
-import { injector } from "./injector.js";
+import { assertAllowedCommand, attach, close, game, launch, status } from "./game.js";
 import { waitFor, validateWaitArgs } from "./waitFor.js";
-
-const ipc = new GmodIpc();
-const server = new McpServer({ name: "gmod-mcp", version: "0.1.0" });
 
 type Content = { content: any[]; isError?: boolean };
 
-function textResult(obj: unknown): Content {
-  return { content: [{ type: "text", text: typeof obj === "string" ? obj : JSON.stringify(obj, null, 2) }] };
+const server = new McpServer({ name: "gmod-mcp", version: "0.2.0" });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function text(value: unknown): { type: "text"; text: string } {
+  return { type: "text", text: typeof value === "string" ? value : JSON.stringify(value) };
 }
 
-function errorResult(msg: string): Content {
-  return { content: [{ type: "text", text: `Error: ${msg}` }], isError: true };
-}
-
-// Run an IPC method and unwrap the envelope into MCP content.
-async function call(method: string, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<Content> {
-  let env: Envelope;
-  try {
-    env = await ipc.request(method, params, timeoutMs);
-  } catch (e: any) {
-    return errorResult(String(e?.message ?? e));
-  }
-  if (!env.ok) return errorResult(env.error ?? "unknown error");
-  return textResult(env.result ?? {});
-}
-
-// Compact one-line-per-mark legend for a marked screenshot. Panel marks list
-// their click centre; entity marks list the entity id usable with other tools.
-function formatMarks(marks: any[]): string {
-  if (marks.length === 0) return "marks: none (no interactive panels or visible entities in view)";
-  const lines = marks.map((m) => {
-    if (m.kind === "panel") {
-      const label = m.text ? ` "${m.text}"` : m.name ? ` name=${m.name}` : "";
-      return `[${m.mark}] panel ${m.class}${label} center=(${m.cx},${m.cy}) rect=${m.x},${m.y},${m.w}x${m.h}`;
-    }
-    const who = m.name ? ` "${m.name}"` : "";
-    return `[${m.mark}] entity #${m.id} ${m.class}${who} model=${m.model} dist=${m.dist} at=(${m.x},${m.y})`;
-  });
-  return (
-    "marks (click a panel with gmod_cursor {mark, click:true}; type with gmod_type {mark}):\n" +
-    lines.join("\n")
-  );
-}
-
-// Run a capture method and return image content. Handles the pause-menu dance:
-// the Lua side closes the menu and signals retry, so we wait a frame and retry once.
-async function captureImage(method: string, args: Record<string, unknown>): Promise<Content> {
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let env: Envelope;
+function tool(name: string, description: string, inputSchema: z.ZodRawShape, run: (args: any) => Promise<Content | object>) {
+  server.registerTool(name, { description, inputSchema }, async (args: any) => {
     try {
-      env = await ipc.request(method, args, 20000);
+      const result = await run(args);
+      return "content" in result ? (result as Content) : { content: [text(result)] };
     } catch (e: any) {
-      return errorResult(String(e?.message ?? e));
+      return { content: [text(`Error: ${e?.message ?? e}`)], isError: true };
     }
-    if (!env.ok) return errorResult(env.error ?? "screenshot failed");
+  });
+}
 
-    const r = env.result ?? {};
-    if (r.base64) {
-      const mime = r.format === "png" ? "image/png" : "image/jpeg";
-      const label =
-        (r.panel ? `${r.panel}${r.name ? ` "${r.name}"` : ""} — ` : "") + `${r.width}x${r.height} ${r.format}`;
-      const content: any[] = [
-        { type: "image", data: r.base64, mimeType: mime },
-        { type: "text", text: label },
-      ];
-      if (Array.isArray(r.marks)) {
-        content.push({ type: "text", text: formatMarks(r.marks) });
-      }
-      return { content };
-    }
-    // Lua-level failure. If the agent just hid the pause menu, the next frame
-    // should capture cleanly — wait briefly and retry once.
-    if (r.retry && attempt === 0) {
-      await sleep(150);
-      continue;
-    }
-    return errorResult(r.error ?? "screenshot failed");
+async function request(method: string, params: Record<string, unknown> = {}): Promise<any> {
+  const envelope = await game().ipc.request(method, params);
+  if (!envelope.ok) throw new Error(envelope.error ?? "unknown error");
+  return envelope.result ?? {};
+}
+
+function describeMark(m: any): string {
+  if (m.kind === "panel") {
+    return `[${m.mark}] ${m.class}${m.name ? ` name=${m.name}` : ""}${m.text ? ` "${m.text}"` : ""} [${m.x},${m.y} ${m.w}x${m.h}]`;
   }
-  return errorResult("screenshot failed");
+  return `[${m.mark}] entity #${m.id} ${m.class}${m.name ? ` "${m.name}"` : ""} ${m.model} dist=${m.dist}`;
+}
+
+function imageContent(image: any): any[] {
+  const mimeType = image.format === "png" ? "image/png" : "image/jpeg";
+  const label = `${image.panel ? `${image.panel}, ` : ""}${image.width}x${image.height}`;
+  const marks = image.marks ? `\n${image.marks.map(describeMark).join("\n") || "nothing to mark"}` : "";
+  return [{ type: "image", data: image.base64, mimeType }, text(label + marks)];
+}
+
+/** Starts a tool call or script in the game and waits for it to finish. */
+async function run(what: { tool: string; args: unknown } | { code: string }, timeoutMs = 15000): Promise<Content> {
+  const { run } = await request("start", { ...what, timeoutMs });
+  const deadline = Date.now() + timeoutMs + 5000;
+  let result: any;
+  do {
+    if (Date.now() > deadline) throw new Error("the game stopped responding while this was running");
+    await sleep(30);
+    result = await request("poll", { run });
+  } while (!result.finished);
+
+  const { output, error, errors, images = [] } = result;
+  const returns = Array.isArray(result.returns) ? result.returns : [];
+  const summary: Record<string, unknown> = {};
+  if (output) summary.output = output;
+  if (returns.length > 0) summary.returns = "tool" in what ? returns[0] : returns;
+  if (errors?.length > 0) summary.luaErrors = errors;
+  if (error) summary.error = error;
+
+  const content = images.flatMap(imageContent);
+  if (Object.keys(summary).length > 0) content.push(text("tool" in what && Object.keys(summary).join() === "returns" ? summary.returns : summary));
+  if (content.length === 0) content.push(text("done"));
+  return { content, isError: Boolean(error) };
 }
 
 // ---------------------------------------------------------------------------
-// Status / lifecycle
+// Shared argument shapes
 // ---------------------------------------------------------------------------
-server.registerTool(
+const panelTarget = {
+  panel: z.string().optional().describe('Panel by text, name or class (exact matches win), or "@focus" for the focused one'),
+  mark: z.number().optional().describe("Panel number from the last screenshot taken with marks"),
+};
+const pointTarget = {
+  ...panelTarget,
+  x: z.number().optional().describe("Screen position, instead of a panel"),
+  y: z.number().optional(),
+};
+
+// ---------------------------------------------------------------------------
+// Game
+// ---------------------------------------------------------------------------
+tool(
+  "gmod_launch",
+  "Start Garry's Mod for testing and connect to it, or connect to a game that is already open (attach). It runs hidden and muted at 1920x1080, without touching the user's screen, mouse or settings. Returns once the map (or main menu) is ready. Refuses if any game is open. Close it with gmod_close when done.",
+  {
+    map: z.string().optional().describe("Map to load on a local listen server, e.g. gm_construct"),
+    connect: z.string().optional().describe("Local dedicated server to join instead, e.g. 127.0.0.1:27015"),
+    workshop: z.boolean().optional().describe("Load the user's workshop addons (slower)"),
+    visible: z.boolean().optional().describe("Show the game on the user's screen. It can take their focus and mouse, so only when they ask"),
+    allowMultiple: z.boolean().optional().describe("Launch even though a game is open. If it is the user's own game, only with their permission"),
+    attach: z.number().optional().describe("Process ID of an open game to connect to instead of launching. Only when the user asks"),
+  },
+  ({ attach: pid, ...options }) => (pid ? attach(pid) : launch(options))
+);
+
+tool("gmod_close", "Close the game you launched. Its settings are not saved.", {}, close);
+
+tool(
   "gmod_status",
-  {
-    description:
-      "Report whether Garry's Mod is running, whether core.dll is injected, and whether the in-game IPC pipe is responding. Call this first.",
-    inputSchema: {},
-  },
-  async () => {
-    const status = await injector.status();
-    const ping = await ipc.ping();
-    return textResult({ injector: status, ping: ping ?? "no response" });
-  }
-);
-
-server.registerTool(
-  "gmod_inject",
-  {
-    description:
-      "Inject core.dll into the running Garry's Mod process (idempotent). Use when gmod_status reports injected=false. Requires the game to be running.",
-    inputSchema: {},
-  },
-  async () => textResult(await injector.inject())
-);
-
-server.registerTool(
-  "gmod_reload_agent",
-  {
-    description:
-      "Hot-reload the in-game Lua agent (bootstrap.lua) from disk without restarting the game. Use after editing the agent script.",
-    inputSchema: {},
-  },
-  async () => call("reload_bootstrap")
+  "List open Garry's Mod games: process ID, whether an agent or the user opened it, and which one you are connected to.",
+  {},
+  status
 );
 
 // ---------------------------------------------------------------------------
-// Lua + state + console
+// Code
 // ---------------------------------------------------------------------------
-server.registerTool(
+tool(
   "gmod_lua_run",
+  `Run a Lua script in the client realm. Prefer one script over a chain of calls: it can wait for things and use the other tools, and returns printed output, return values, screenshots and any new client Lua errors.
+Added globals:
+  wait(seconds), wait(fn, timeoutSeconds) - pause, or poll fn each frame until truthy and return its value
+  mouse{}, keyboard{}, player{}, screenshot{}, panels{} - the gmod_ tools of the same name, same arguments; panel may also be a panel object
+  state{} - table of the player, weapon, aim target and nearby entities
+Example: keyboard{key="F4"} wait(function() return IsValid(MyMenu) end) mouse{panel=MyMenu.Buy, click=true} wait(0.5) screenshot{} return MyMenu.Total
+A failed step stops the script and reports the line. Held input is released when it ends. A map change ends it.`,
   {
-    description:
-      "Run Lua in the client realm and return printed output plus return values. Full persistent Lua environment (no length limit, locals persist within the snippet). Example: 'print(LocalPlayer():Nick())'. The code runs inside a render hook: wrap world-changing actions (e.g. removing entities) in timer.Simple(0, function() ... end) so they run on the next game tick.",
-    inputSchema: { code: z.string().describe("Lua source to execute in the client state") },
+    code: z.string().describe("Lua source"),
+    timeoutMs: z.number().max(120000).optional().describe("Default 15000"),
   },
-  async ({ code }) => call("lua_run", { code })
+  ({ code, timeoutMs }) => run({ code }, timeoutMs)
 );
 
-server.registerTool(
-  "gmod_get_state",
-  {
-    description:
-      "Structured snapshot of the game: player position/angles/health/armor/weapon/ammo, eye-trace target, nearby entities (sorted by distance), map, and UI/cursor state. Prefer this over a screenshot for situational awareness.",
-    inputSchema: {
-      radius: z.number().optional().describe("Entity search radius in units (default 1024)"),
-      maxEntities: z.number().optional().describe("Max nearby entities to return (default 30)"),
-    },
-  },
-  async (args) => call("get_state", args)
-);
-
-server.registerTool(
-  "gmod_console_log",
-  {
-    description:
-      "Pull recent game console output (engine Msg/Warning/Error and Lua print). Use sinceId for incremental reads, filter for a substring, severity for a minimum level (0=msg,1=warning,3=error).",
-    inputSchema: {
-      limit: z.number().optional().describe("Max most-recent entries to return (default 200). Alias: lines"),
-      lines: z.number().optional().describe("Alias for limit"),
-      sinceId: z.number().optional().describe("Only return lines with id greater than this"),
-      filter: z.string().optional().describe("Case-insensitive substring filter"),
-      severity: z.number().optional().describe("Minimum severity (0=msg,1=warning,2=assert,3=error)"),
-    },
-  },
-  async (args) => {
-    const { limit, lines, ...rest } = args as any;
-    return call("console_log", { ...rest, lines: limit ?? lines });
-  }
-);
-
-server.registerTool(
-  "gmod_console_command",
-  {
-    description:
-      "Run any console command through the engine's command buffer (unrestricted, like typing in the console). This is how you change level, join/leave servers, and run cvars/concommands — e.g. 'map gm_construct', 'connect 1.2.3.4:27015', 'disconnect', 'gamemode sandbox', 'say hi', 'noclip'. Commands run on the next frame; read results via gmod_console_log.",
-    inputSchema: { command: z.string().describe("The full console command line, e.g. 'map gm_construct'") },
-  },
-  async ({ command }) => call("console_command", { command })
-);
-
-server.registerTool(
-  "gmod_lua_errors",
-  {
-    description:
-      "Structured client-realm Lua errors captured via OnLuaError: message, file/line, stack frames, realm, addon, and a repeat count (identical errors are de-duplicated). Pass since/epoch from a previous call to get only new or repeated errors; an epoch change means the Lua state was recreated (map load) and seqs restarted. Errors raised during a map load before the agent reloads may only appear in gmod_console_log.",
-    inputSchema: {
-      since: z.number().optional().describe("Only errors whose latest occurrence seq is greater than this (use nextSeq)"),
-      epoch: z.string().optional().describe("epoch from the previous call; if it differs, since is ignored"),
-      limit: z.number().optional().describe("Max errors to return, most recent (default 20)"),
-      clear: z.boolean().optional().describe("Clear the buffer after reading"),
-    },
-  },
-  async (args) => call("lua_errors", args)
-);
-
-server.registerTool(
+tool(
   "gmod_wait_for",
+  "Wait until one condition holds. Unlike wait() in a script, this survives map changes and reconnects. A timeout returns matched:false.",
   {
-    description:
-      "Block until a game condition holds (or timeout) instead of polling yourself. Give exactly one condition: lua (a Lua expression/chunk evaluated each poll until truthy, e.g. 'IsValid(LocalPlayer()) and LocalPlayer():Alive()'), console (case-insensitive regex matched against console lines printed after the wait starts), hook (wait until a GMod hook fires, e.g. 'PlayerSpawn', 'OnPlayerChat' — returns its arguments), luaError (wait for a new Lua error), or inGame (wait until a map is loaded and the local player exists — use after 'map'/'connect'). Survives map loads. A timeout is not an error: the result has matched:false.",
-    inputSchema: {
-      lua: z.string().optional().describe("Lua expression or chunk; done when it returns a truthy value"),
-      console: z.string().optional().describe("Regex (case-insensitive) for a new console line"),
-      hook: z.string().optional().describe("Hook name to wait for"),
-      luaError: z.boolean().optional().describe("Wait for a new Lua error"),
-      inGame: z.boolean().optional().describe("Wait until in a map with a valid local player"),
-      timeoutMs: z.number().optional().describe("Give up after this long (default 10000, max 120000)"),
-      pollMs: z.number().optional().describe("Poll interval (default 100)"),
-    },
+    inGame: z.boolean().optional().describe("A map is loaded, the player has joined and loading hitches are over"),
+    lua: z.string().optional().describe("Lua expression that returns something truthy"),
+    console: z.string().optional().describe("Case-insensitive regex matching a new console line"),
+    hook: z.string().optional().describe("Client hook that fires, e.g. OnPlayerChat; returns its arguments"),
+    luaError: z.boolean().optional().describe("A new client Lua error"),
+    timeoutMs: z.number().optional().describe("Default 10000, max 120000"),
   },
   async (args) => {
-    const bad = validateWaitArgs(args);
-    if (bad) return errorResult(bad);
-    return textResult(await waitFor(ipc, args));
+    const problem = validateWaitArgs(args);
+    if (problem) throw new Error(problem);
+    return waitFor(game().ipc, args);
   }
 );
 
+tool(
+  "gmod_console",
+  "Run a console command, read the console, or both. With a command, returns what was printed after it. Covers map, connect, cvars, binds and server-side lua_run on a listen server. Contains client and listen server output, including errors from both.",
+  {
+    command: z.string().optional().describe("Console line to run, e.g. 'map gm_flatgrass'"),
+    filter: z.string().optional().describe("Only lines containing this"),
+    minSeverity: z.enum(["warning", "error"]).optional().describe("error includes Lua errors"),
+    sinceId: z.number().optional().describe("Only lines after this ID (nextId from an earlier call)"),
+    limit: z.number().optional().describe("Most recent lines to return (default 50)"),
+  },
+  async ({ command, filter, minSeverity, sinceId, limit }) => {
+    const latest = async () => (await request("console_log", { lines: 1 })).nextId as number;
+    let since = sinceId ?? 0;
+    if (command) {
+      assertAllowedCommand(command);
+      since = (await latest()) - 1;
+      await request("console_command", { command });
+      // Return once output has been quiet for a moment.
+      let seen = since + 1;
+      for (let quiet = 0, waited = 0; quiet < 3 && waited < 20; waited++) {
+        await sleep(100);
+        const now = await latest();
+        quiet = now === seen ? quiet + 1 : 0;
+        seen = now;
+      }
+    }
+    const { lines, nextId } = await request("console_log", {
+      sinceId: since,
+      lines: limit ?? 50,
+      filter: filter ?? "",
+      severity: minSeverity === "error" ? 3 : minSeverity === "warning" ? 1 : 0,
+    });
+    const body = lines.map((l: any) => `${l.severity >= 3 ? "ERROR " : l.severity >= 1 ? "WARN " : ""}${l.text}`).join("\n");
+    return { content: [text(`${body || "(no output)"}\n[nextId ${nextId}]`)] };
+  }
+);
+
+tool(
+  "gmod_lua_errors",
+  "Client Lua errors with file, line, stack, addon and repeat count, identical ones merged. Pass back nextSeq as since, with epoch, to get only newer ones; the epoch changes with the map. For server errors use gmod_console with minSeverity error.",
+  {
+    since: z.number().optional(),
+    epoch: z.string().optional(),
+    limit: z.number().optional().describe("Default 20"),
+    clear: z.boolean().optional().describe("Forget them after reading"),
+  },
+  (args) => request("lua_errors", args)
+);
+
 // ---------------------------------------------------------------------------
-// Screenshot
+// Seeing and using the game
 // ---------------------------------------------------------------------------
-server.registerTool(
+tool(
   "gmod_screenshot",
+  "Take a screenshot including the HUD and menus. marks draws numbers on clickable panels or visible entities and lists them; use a panel's number as mark in other tools. Needs a loaded map.",
   {
-    description:
-      "Capture the current frame including HUD and VGUI menus (via GMod's render.Capture) and return it as an image. Optional crop region (x,y,w,h in pixels). Set marks to overlay numbered labels — 'panels' boxes every clickable/typeable VGUI panel, 'entities' tags visible entities, 'both' does both — and get a legend mapping each number to a panel (with its click centre) or entity id. Then act on a mark directly: gmod_cursor {mark, click:true} or gmod_type {mark}. Marks are drawn on a copy of the frame; the player never sees them. Note: returns an error at the main menu (no client render pass) — use gmod_dump_vgui there.",
-    inputSchema: {
-      marks: z
-        .enum(["none", "panels", "entities", "both"])
-        .optional()
-        .describe("Overlay numbered marks (default none)"),
-      maxMarks: z.number().optional().describe("Max marks to draw (default 60)"),
-      radius: z.number().optional().describe("Entity mark search radius in units (default 2048)"),
-      includeOccluded: z.boolean().optional().describe("Also mark entities hidden behind walls"),
-      format: z.enum(["jpeg", "png"]).optional().describe("Image format (default jpeg)"),
-      quality: z.number().min(1).max(100).optional().describe("JPEG quality 1-100 (default 80)"),
-      x: z.number().optional().describe("Crop region left (px)"),
-      y: z.number().optional().describe("Crop region top (px)"),
-      w: z.number().optional().describe("Crop region width (px); omit for full width"),
-      h: z.number().optional().describe("Crop region height (px); omit for full height"),
-    },
+    ...panelTarget,
+    padding: z.number().optional().describe("Extra pixels around the panel"),
+    x: z.number().optional().describe("Crop left; with y, w, h"),
+    y: z.number().optional(),
+    w: z.number().optional(),
+    h: z.number().optional(),
+    marks: z.enum(["panels", "entities", "both"]).optional(),
+    maxMarks: z.number().optional().describe("Default 60"),
+    radius: z.number().optional().describe("Entity mark radius in units (default 2048)"),
+    includeOccluded: z.boolean().optional().describe("Also mark entities behind walls"),
+    format: z.enum(["jpeg", "png"]).optional(),
+    quality: z.number().min(1).max(100).optional().describe("JPEG quality (default 80)"),
   },
-  async (args) => captureImage("screenshot", args)
+  (args) => run({ tool: "screenshot", args })
 );
 
-server.registerTool(
-  "gmod_screenshot_panel",
+tool(
+  "gmod_panels",
+  "Inspect VGUI/Derma. With no target, lists the visible panel tree, optionally filtered. With a target, returns that panel's details: whether a player could click it and why not, its state, parents, and the Lua files and lines that define it.",
   {
-    description:
-      "Screenshot a single VGUI panel, cropped to its on-screen bounds. Target it by panel (a class/name/text substring, like gmod_dump_vgui's filter), by a screen point x,y (topmost panel there), or set focused to capture the keyboard-focused panel. padding adds a margin (px) around the panel for surrounding context. Same render-pass/pause-menu caveats as gmod_screenshot.",
-    inputSchema: {
-      panel: z.string().optional().describe("Locate panel by class/name/text substring"),
-      focused: z.boolean().optional().describe("Capture the keyboard-focused panel instead of using a selector"),
-      x: z.number().optional().describe("Screen x to hit-test a panel (with y)"),
-      y: z.number().optional().describe("Screen y to hit-test a panel (with x)"),
-      padding: z.number().optional().describe("Extra margin around the panel in px (default 0)"),
-      format: z.enum(["jpeg", "png"]).optional().describe("Image format (default jpeg)"),
-      quality: z.number().min(1).max(100).optional().describe("JPEG quality 1-100 (default 80)"),
-    },
+    ...pointTarget,
+    filter: z.string().optional().describe("List only panels whose text, name or class contains this, with their parents"),
+    includeInvisible: z.boolean().optional(),
+    maxDepth: z.number().optional().describe("Default 12"),
+    limit: z.number().optional().describe("Most panels to list (default 300)"),
   },
-  async (args) => captureImage("screenshot_panel", args)
+  (args) => run({ tool: "panels", args })
 );
 
-// ---------------------------------------------------------------------------
-// Input (no OS mouse/keyboard involved)
-// ---------------------------------------------------------------------------
-server.registerTool(
-  "gmod_input",
+tool(
+  "gmod_mouse",
+  "Use the mouse like a player: hover, click, drag, scroll or hold. Fails if the panel is covered, disabled or off-screen. With no menu open, clicks are the player's fire buttons. Never moves the user's real mouse. With no action given, it only hovers.",
   {
-    description:
-      "Set or clear held movement input. buttons holds keys down (forward/back/moveleft/moveright/jump/duck/use/attack/attack2/reload/speed/...); forward/side/up are analog movement (-1..1 of move speed; positive forward/right/up). durationMs auto-releases after the time; omit to hold until cleared. Set clearOthers to replace currently-held keys.",
-    inputSchema: {
-      buttons: z.array(z.string()).optional().describe("Button names to hold"),
-      forward: z.number().optional().describe("Forward move, e.g. 1 (full) / -1 (back)"),
-      side: z.number().optional().describe("Strafe, positive = right"),
-      up: z.number().optional().describe("Up move (ladders/water/noclip)"),
-      durationMs: z.number().optional().describe("Auto-release after this many ms"),
-      clearOthers: z.boolean().optional().describe("Clear currently-held buttons first"),
-    },
+    ...pointTarget,
+    click: z.boolean().optional(),
+    double: z.boolean().optional().describe("Double-click"),
+    button: z.enum(["left", "right", "middle"]).optional().describe("Default left"),
+    drag: z.object({ x: z.number().optional(), y: z.number().optional() }).optional().describe("Drag by this many pixels"),
+    dragTo: z.object(pointTarget).optional().describe("Drag onto another panel or position"),
+    scroll: z.number().optional().describe("Wheel notches; positive is up"),
+    holdMs: z.number().optional().describe("Keep the button down this long, returning immediately"),
   },
-  async (args) => call("input_set", args)
+  (args) => run({ tool: "mouse", args })
 );
 
-server.registerTool(
-  "gmod_input_clear",
+tool(
+  "gmod_keyboard",
+  "Type text or press real keys, triggering binds and code that checks keys (input.IsKeyDown, PlayerButtonDown). For plain movement or firing use gmod_player. With a panel, clicks it first and replaces its text. Text is typed before key is pressed.",
   {
-    description: "Release all synthesised input (held buttons, movement, taps; optionally the look target).",
-    inputSchema: { look: z.boolean().optional().describe("Also cancel an in-progress look") },
+    ...panelTarget,
+    text: z.string().optional(),
+    append: z.boolean().optional().describe("Add to the panel's text instead of replacing it"),
+    key: z.string().optional().describe("Key or combination: F4, E, ESCAPE, ENTER, LSHIFT, CTRL+A"),
+    holdMs: z.number().optional().describe("Keep key down this long, returning immediately. Default is a tap"),
+    release: z.boolean().optional().describe("First let go of everything held"),
   },
-  async (args) => call("input_clear", args)
+  (args) => run({ tool: "keyboard", args })
 );
 
-server.registerTool(
-  "gmod_look",
+tool(
+  "gmod_player",
+  "Move, look and act as the player, whatever keys are bound. Returns the resulting position and view angles.",
   {
-    description:
-      "Aim the view toward an angle, smoothly over a few ticks. Absolute pitch/yaw in degrees (pitch -89..89, up is negative). Set relative to offset from the current angle, instant to snap immediately, or speed for degrees-per-tick.",
-    inputSchema: {
-      pitch: z.number().optional(),
-      yaw: z.number().optional(),
-      relative: z.boolean().optional(),
-      instant: z.boolean().optional(),
-      speed: z.number().optional().describe("Max degrees per tick (default 8)"),
-    },
+    buttons: z
+      .array(z.string())
+      .optional()
+      .describe("attack, attack2, jump, duck, use, reload, speed, walk, zoom, forward, back, moveleft, moveright..."),
+    forward: z.number().optional().describe("-1 to 1; negative is back"),
+    side: z.number().optional().describe("-1 to 1; positive is right"),
+    up: z.number().optional().describe("-1 to 1; for noclip, water and ladders"),
+    look: z
+      .object({
+        pitch: z.number().optional().describe("-89 to 89; negative is up"),
+        yaw: z.number().optional(),
+        relative: z.boolean().optional().describe("Offset from the current view"),
+        instant: z.boolean().optional(),
+        speed: z.number().optional().describe("Degrees per tick (default 8)"),
+      })
+      .optional(),
+    holdMs: z.number().optional().describe("Keep buttons and movement going this long, returning immediately. Default is a 100ms tap"),
+    release: z.boolean().optional().describe("First stop all held buttons, keys, movement and looking"),
   },
-  async (args) => call("look", args)
-);
-
-server.registerTool(
-  "gmod_press",
-  {
-    description:
-      "Tap a button once for a short duration (default 100ms). Good for a single fire/jump/use/reload. button names match gmod_input.",
-    inputSchema: {
-      button: z.string().describe("Button name, e.g. 'attack', 'jump', 'use', 'reload'"),
-      durationMs: z.number().optional(),
-    },
-  },
-  async (args) => call("press", args)
+  (args) => run({ tool: "player", args })
 );
 
 // ---------------------------------------------------------------------------
-// VGUI introspection + menu interaction
-// ---------------------------------------------------------------------------
-server.registerTool(
-  "gmod_dump_vgui",
-  {
-    description:
-      "Dump the VGUI panel tree (class, name, screen rect x/y/w/h, visibility, text). Use this to find clickable panels reliably, then click their center with gmod_cursor. filter narrows to panels whose class/name/text contains a substring.",
-    inputSchema: {
-      filter: z.string().optional().describe("Substring filter on class/name/text"),
-      maxDepth: z.number().optional().describe("Max tree depth (default 12)"),
-      includeInvisible: z.boolean().optional().describe("Include hidden panels (default false)"),
-      limit: z.number().optional().describe("Max nodes (default 1500)"),
-    },
-  },
-  async (args) => call("dump_vgui", args)
-);
-
-server.registerTool(
-  "gmod_cursor",
-  {
-    description:
-      "Move the in-game cursor and optionally click a VGUI panel. Provide mark (a panel number from the last gmod_screenshot with marks), screen x,y, OR panel (a class/name/text substring to locate and click its center). This drives the game's cursor only — your real mouse is not moved. The cursor must be active (a menu open) for clicks to register.",
-    inputSchema: {
-      mark: z.number().optional().describe("Panel mark number from the last marked screenshot"),
-      x: z.number().optional(),
-      y: z.number().optional(),
-      panel: z.string().optional().describe("Locate a panel by class/name/text substring and target its center"),
-      click: z.boolean().optional().describe("Click after moving"),
-      button: z.enum(["left", "right"]).optional().describe("Mouse button (default left)"),
-    },
-  },
-  async (args) => call("cursor", args)
-);
-
-server.registerTool(
-  "gmod_type",
-  {
-    description:
-      "Type text into a VGUI text entry. Targets the keyboard-focused panel, a panel mark from the last marked screenshot, or a panel located by name/class substring. Set append to add to existing text, enter to fire the entry's enter handler.",
-    inputSchema: {
-      text: z.string(),
-      mark: z.number().optional().describe("Panel mark number from the last marked screenshot"),
-      panel: z.string().optional().describe("Locate target by class/name substring instead of using focus"),
-      append: z.boolean().optional(),
-      enter: z.boolean().optional(),
-    },
-  },
-  async (args) => call("type", args)
-);
-
-// ---------------------------------------------------------------------------
-async function main() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  // stderr is safe for logging under stdio transport (stdout is the protocol).
-  console.error("[gmod-mcp] server ready");
-}
-
-main().catch((e) => {
-  console.error("[gmod-mcp] fatal:", e);
-  process.exit(1);
-});
+await server.connect(new StdioServerTransport());
+// stdout carries the protocol; stderr is safe for logging.
+console.error("[gmod-mcp] server ready");

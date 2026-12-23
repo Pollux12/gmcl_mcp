@@ -6,8 +6,6 @@
 
 import net from "node:net";
 
-const PIPE_PATH = "\\\\.\\pipe\\gmod_mcp";
-
 export interface Envelope {
   id?: number;
   ok: boolean;
@@ -28,12 +26,14 @@ export class GmodIpc {
   private nextId = 1;
   private pending = new Map<number, Pending>();
 
+  constructor(private readonly pid: number) {}
+
   private connect(): Promise<net.Socket> {
     if (this.socket && !this.socket.destroyed) return Promise.resolve(this.socket);
     if (this.connecting) return this.connecting;
 
     this.connecting = new Promise<net.Socket>((resolve, reject) => {
-      const sock = net.connect({ path: PIPE_PATH });
+      const sock = net.connect({ path: `\\\\.\\pipe\\gmod_mcp_${this.pid}` });
 
       sock.on("connect", () => {
         this.socket = sock;
@@ -53,14 +53,7 @@ export class GmodIpc {
 
   private friendlyError(err: NodeJS.ErrnoException): Error {
     if (err.code === "ENOENT" || err.code === "ECONNREFUSED") {
-      return new Error(
-        "Cannot reach the in-game DLL (pipe not found). Is Garry's Mod running and is core.dll injected? Try the gmod_inject tool."
-      );
-    }
-    if (err.code === "ETIMEDOUT" || err.code === "EBUSY") {
-      return new Error(
-        "The in-game DLL's pipe is busy (another client is connected). Older core.dll builds serve one client at a time — restart the game and inject a current build."
-      );
+      return new Error(`Game process ${this.pid} is not responding. It may have closed or crashed; check gmod_status.`);
     }
     return err;
   }
@@ -128,12 +121,7 @@ export class GmodIpc {
     });
   }
 
-  /** Connectivity probe used by gmod_status; never throws. */
-  async ping(): Promise<Envelope | null> {
-    try {
-      return await this.request("ping", {}, 3000);
-    } catch {
-      return null;
-    }
+  close() {
+    this.teardown(new Error("connection closed"));
   }
 }

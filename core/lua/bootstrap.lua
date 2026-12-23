@@ -1,39 +1,19 @@
 --[[
-	gmod-mcp bootstrap agent (client realm)
+	gmod-mcp in-game agent
 
-	Loaded once into the client Lua state by core.dll. Exposes a single entry
-	point, MCP._dispatch(name, argJson), which the native pump calls on the main
-	thread. All game interaction (input synthesis, state introspection, VGUI)
-	lives here where the Lua API is rich; the C++ side only handles IPC, the D3D9
-	screenshot hook, and console capture.
+	Loaded by core.dll into the client Lua state (and the menu state, before a map
+	is loaded). The native pump calls MCP._dispatch(name, argJson) on the main
+	thread.
 
-	Input is injected through a CreateMove hook reading MCP.state — this never
-	touches the OS mouse/keyboard.
+	Every in-game tool is a function in TOOLS. A tool call and a gmod_lua_run script
+	both start a "run": a coroutine stepped once per frame, so tools can wait for the
+	game to react, and scripts can call the same tools by name.
 ]]
 
 MCP = MCP or {}
-MCP.version = "0.1.0"
+MCP.version = "0.2.0"
 
-----------------------------------------------------------------------
--- State
-----------------------------------------------------------------------
-MCP.state = MCP.state or {
-	held = {},                                   -- buttonName -> expireTime | true
-	move = { forward = 0, side = 0, up = 0, expire = 0 }, -- expire: time | true | 0(off)
-	taps = {},                                   -- { {button=IN_x, expire=time}, ... }
-	look = nil,                                  -- { p, y, r, speed } | nil
-}
-
--- Friendly button names -> IN_ enums.
-local BUTTONS = {
-	attack = IN_ATTACK, attack2 = IN_ATTACK2, fire = IN_ATTACK, altfire = IN_ATTACK2,
-	jump = IN_JUMP, duck = IN_DUCK, crouch = IN_DUCK,
-	forward = IN_FORWARD, back = IN_BACK, use = IN_USE, reload = IN_RELOAD,
-	moveleft = IN_MOVELEFT, moveright = IN_MOVERIGHT,
-	turnleft = IN_LEFT, turnright = IN_RIGHT,
-	speed = IN_SPEED, sprint = IN_SPEED, walk = IN_WALK, zoom = IN_ZOOM,
-	score = IN_SCORE, weapon1 = IN_WEAPON1, weapon2 = IN_WEAPON2,
-}
+local native = _mcp_native
 
 ----------------------------------------------------------------------
 -- Helpers
@@ -65,307 +45,19 @@ local function safeText(panel)
 	return nil
 end
 
-local function tableKeys(t)
-	local out = {}
-	for k in pairs(t) do out[#out + 1] = k end
-	return out
+-- Lets the game advance: ends this frame's step of the current run.
+local function yieldFrames(count)
+	for _ = 1, count do coroutine.yield() end
 end
 
--- Depth-first search of the VGUI tree for the first visible panel whose class,
--- name, or text contains `needle` (lowercased substring).
-local function findPanel(needle)
-	local match
-	local function walk(p)
-		if match or not IsValid(p) then return end
-		if p:IsVisible() then
-			local cls = string.lower(p:GetClassName() or "")
-			local nm = p.GetName and string.lower(p:GetName() or "") or ""
-			local txt = safeText(p)
-			txt = txt and string.lower(txt) or ""
-			if cls:find(needle, 1, true) or nm:find(needle, 1, true) or txt:find(needle, 1, true) then
-				match = p
-				return
-			end
-		end
-		for _, c in ipairs(p:GetChildren()) do walk(c) end
-	end
-	walk(vgui.GetWorldPanel())
-	return match
+local function yieldFor(seconds)
+	local finish = SysTime() + seconds
+	repeat coroutine.yield() until SysTime() >= finish
 end
 
 ----------------------------------------------------------------------
--- CreateMove: apply synthesised input every tick (no OS input involved)
+-- Panels: geometry, lookup, description
 ----------------------------------------------------------------------
-hook.Add("CreateMove", "gmod_mcp_createmove", function(cmd)
-	local s = MCP.state
-	local now = CurTime()
-
-	-- Held buttons
-	local btn = cmd:GetButtons()
-	for name, expire in pairs(s.held) do
-		if expire == true or expire > now then
-			local b = BUTTONS[name]
-			if b then btn = bit.bor(btn, b) end
-		else
-			s.held[name] = nil
-		end
-	end
-
-	-- Discrete taps
-	for i = #s.taps, 1, -1 do
-		local t = s.taps[i]
-		if now <= t.expire then
-			btn = bit.bor(btn, t.button)
-		else
-			table.remove(s.taps, i)
-		end
-	end
-	cmd:SetButtons(btn)
-
-	-- Movement
-	local m = s.move
-	if m.expire == true or (type(m.expire) == "number" and m.expire > now) then
-		if m.forward ~= 0 then cmd:SetForwardMove(m.forward) end
-		if m.side ~= 0 then cmd:SetSideMove(m.side) end
-		if m.up ~= 0 then cmd:SetUpMove(m.up) end
-	else
-		m.forward, m.side, m.up, m.expire = 0, 0, 0, 0
-	end
-
-	-- Smoothed look toward a target angle
-	if s.look then
-		local cur = cmd:GetViewAngles()
-		local spd = s.look.speed or 8
-		local dp = math.Clamp(s.look.p - cur.p, -spd, spd)
-		local dy = math.Clamp(math.AngleDifference(s.look.y, cur.y), -spd, spd)
-		local na = Angle(cur.p + dp, cur.y + dy, 0)
-		na.p = math.Clamp(na.p, -89, 89)
-		cmd:SetViewAngles(na)
-		if math.abs(s.look.p - na.p) < 0.15 and math.abs(math.AngleDifference(s.look.y, na.y)) < 0.15 then
-			s.look = nil
-		end
-	end
-end)
-
-----------------------------------------------------------------------
--- Command pump: drain native commands every frame, inside a render pass so
--- screenshots (render.Capture) work. _mcp_native.pump is a C function the DLL
--- registers as a global before this script runs.
-----------------------------------------------------------------------
--- DrawOverlay runs after all VGUI/HUD painting, so render.Capture there sees the
--- whole frame including menus. (PostRender runs *before* VGUI is drawn, so
--- captures from it miss every panel.) PostRender is kept as a fallback in case
--- another addon's DrawOverlay hook returns a value and stops ours being called.
-if _mcp_native then
-	local lastOverlay = 0
-	hook.Add("DrawOverlay", "gmod_mcp_pump", function()
-		lastOverlay = SysTime()
-		_mcp_native.pump()
-	end)
-	hook.Add("PostRender", "gmod_mcp_pump", function()
-		if SysTime() - lastOverlay > 0.25 then _mcp_native.pump() end
-	end)
-end
-
-----------------------------------------------------------------------
--- Methods (each takes a decoded args table, returns a result table)
-----------------------------------------------------------------------
-function MCP.Run(args)
-	local code = args.code or ""
-	local out = {}
-	local realPrint = print
-	local function cap(...)
-		local parts = {}
-		for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
-		out[#out + 1] = table.concat(parts, "\t")
-	end
-
-	local fn, cerr = CompileString(code, "gmod_mcp_run", false)
-	if not fn then return { output = "", returns = {}, error = "compile error: " .. tostring(cerr) } end
-
-	print = cap
-	local results = { pcall(fn) }
-	print = realPrint
-
-	if not results[1] then
-		return { output = table.concat(out, "\n"), returns = {}, error = tostring(results[2]) }
-	end
-	local returns = {}
-	for i = 2, #results do returns[#returns + 1] = tostring(results[i]) end
-	return { output = table.concat(out, "\n"), returns = returns }
-end
-
-function MCP.GetState(args)
-	local radius = args.radius or 1024
-	local maxEntities = args.maxEntities or 30
-	-- During a map/server load the client realm exists but its gameplay globals
-	-- (LocalPlayer, CurTime, ...) aren't installed yet, so LocalPlayer() throws
-	-- "attempt to call global 'LocalPlayer' (a nil value)". Report a loading
-	-- state instead of erroring when called mid-transition.
-	if type(LocalPlayer) ~= "function" then
-		return { loading = true, map = (game and game.GetMap and game.GetMap()) or nil }
-	end
-	local ply = LocalPlayer()
-	if not IsValid(ply) then return { loading = true, error = "no local player (in menu or loading)" } end
-
-	local origin = ply:GetPos()
-	local s = {
-		map = game.GetMap(),
-		curtime = CurTime(),
-		player = {
-			name = ply:Nick(),
-			steamid = ply:SteamID(),
-			pos = v2t(origin),
-			eyePos = v2t(ply:EyePos()),
-			eyeAngles = a2t(ply:EyeAngles()),
-			velocity = v2t(ply:GetVelocity()),
-			health = ply:Health(),
-			armor = ply:Armor(),
-			alive = ply:Alive(),
-			team = ply:Team(),
-			onGround = ply:IsOnGround(),
-			crouching = ply:Crouching(),
-		},
-	}
-
-	local wep = ply:GetActiveWeapon()
-	if IsValid(wep) then
-		s.weapon = {
-			class = wep:GetClass(),
-			clip1 = wep:Clip1(),
-			ammo1 = ply:GetAmmoCount(wep:GetPrimaryAmmoType()),
-		}
-	end
-
-	local tr = ply:GetEyeTrace()
-	if tr and tr.Hit then
-		s.aim = {
-			hit = true,
-			pos = v2t(tr.HitPos),
-			dist = math.floor(ply:EyePos():Distance(tr.HitPos)),
-			entity = IsValid(tr.Entity) and entInfo(tr.Entity, origin) or nil,
-		}
-	end
-
-	local nearby = {}
-	for _, e in ipairs(ents.FindInSphere(origin, radius)) do
-		if e ~= ply and IsValid(e) then
-			local info = entInfo(e, origin)
-			if info then nearby[#nearby + 1] = info end
-		end
-	end
-	table.sort(nearby, function(a, b) return (a.dist or 0) < (b.dist or 0) end)
-	while #nearby > maxEntities do table.remove(nearby) end
-	s.entities = nearby
-
-	s.ui = {
-		cursorVisible = vgui.CursorVisible(),
-		gameUIVisible = gui.IsGameUIVisible and gui.IsGameUIVisible() or false,
-	}
-	return s
-end
-
-function MCP.SetInput(args)
-	local s = MCP.state
-	local expire = args.durationMs and (CurTime() + args.durationMs / 1000) or true
-	if args.clearOthers then s.held = {} end
-
-	if args.buttons then
-		for _, name in ipairs(args.buttons) do
-			name = string.lower(tostring(name))
-			if BUTTONS[name] then s.held[name] = expire end
-		end
-	end
-	if args.forward or args.side or args.up then
-		-- forward/side/up arrive as a fraction (-1..1) of move speed; scale to the
-		-- engine units SetForwardMove expects (the server clamps to the real max).
-		local ply = LocalPlayer()
-		local sp = (IsValid(ply) and ply.GetRunSpeed and ply:GetRunSpeed()) or 400
-		if not sp or sp <= 0 then sp = 400 end
-		s.move.forward = (args.forward or 0) * sp
-		s.move.side = (args.side or 0) * sp
-		s.move.up = (args.up or 0) * sp
-		s.move.expire = expire
-	end
-	return { held = tableKeys(s.held), move = { forward = s.move.forward, side = s.move.side, up = s.move.up } }
-end
-
-function MCP.ClearInput(args)
-	MCP.state.held = {}
-	MCP.state.move = { forward = 0, side = 0, up = 0, expire = 0 }
-	MCP.state.taps = {}
-	if args.look then MCP.state.look = nil end
-	return { cleared = true }
-end
-
-function MCP.Look(args)
-	local ply = LocalPlayer()
-	if not IsValid(ply) then return { error = "no local player" } end
-	local cur = ply:EyeAngles()
-
-	local target
-	if args.relative then
-		target = Angle(cur.p + (args.pitch or 0), cur.y + (args.yaw or 0), 0)
-	else
-		target = Angle(args.pitch or cur.p, args.yaw or cur.y, 0)
-	end
-	target.p = math.Clamp(target.p, -89, 89)
-
-	local speed = args.instant and 1e9 or (args.speed or 8)
-	MCP.state.look = { p = target.p, y = target.y, r = 0, speed = speed }
-	return { target = { pitch = target.p, yaw = target.y }, speed = speed }
-end
-
-function MCP.Press(args)
-	local name = string.lower(tostring(args.button or "attack"))
-	local b = BUTTONS[name]
-	if not b then return { error = "unknown button: " .. name } end
-	local durMs = args.durationMs or 100
-	MCP.state.taps[#MCP.state.taps + 1] = { button = b, expire = CurTime() + durMs / 1000 }
-	return { pressed = name, durationMs = durMs }
-end
-
--- render.Capture is blocked while the pause menu (GameUI) is up, AND the menu is
--- still drawn on the current frame even after we hide it. So if it's open, close
--- it and signal retry=true — the caller retries a frame later and captures a clean
--- frame with the menu gone. Returns an error/retry table if not ready, else nil.
-local function captureGuard()
-	if not render or not render.Capture then return { error = "render.Capture unavailable (menu realm?)" } end
-	if gui.IsGameUIVisible and gui.IsGameUIVisible() then
-		if gui.HideGameUI then gui.HideGameUI() end
-		return { error = "pause menu was open; closed it — retrying for a clean frame", retry = true }
-	end
-	return nil
-end
-
--- Capture a screen rect and return the image envelope (or an error table).
-local function captureRegion(x, y, w, h, fmt, quality)
-	local ok, data = pcall(render.Capture, {
-		format = fmt,
-		x = x, y = y, w = w, h = h,
-		quality = quality, alpha = false,
-	})
-	if not ok or not data then
-		return { error = "render.Capture failed (not in a render pass): " .. tostring(data) }
-	end
-	return { format = fmt, width = w, height = h, base64 = util.Base64Encode(data, true) }
-end
-
-----------------------------------------------------------------------
--- Marks ("set-of-marks"): numbered labels over entities and clickable panels,
--- drawn into an off-screen copy of the frame so the player never sees them.
-----------------------------------------------------------------------
-local markFonts = {}
-local function markFont()
-	local size = math.max(14, math.floor(ScrH() / 60))
-	local name = "gmod_mcp_mark_" .. size
-	if not markFonts[name] then
-		surface.CreateFont(name, { font = "Arial", size = size, weight = 800, antialias = true })
-		markFonts[name] = true
-	end
-	return name
-end
-
 -- Screen rect of a panel clipped by all its ancestors (scroll panels etc.), or nil.
 local function visibleRect(p)
 	local x, y = p:LocalToScreen(0, 0)
@@ -413,10 +105,452 @@ local function topPanelAt(x, y)
 	return best
 end
 
--- True if a menu (a panel taking mouse input, not a HUD overlay) covers the
--- point — entities there are hidden behind UI and aren't worth marking.
-local function coveredByMenu(x, y)
-	return topPanelAt(x, y) ~= nil
+local function className(p)
+	return p.ClassName or p:GetClassName() or "?"
+end
+
+local function panelName(p)
+	local name = p.GetName and p:GetName()
+	return name ~= "" and name ~= className(p) and name or nil
+end
+
+-- One-line identification used in results and error messages.
+local function describe(p)
+	if p == vgui.GetWorldPanel() then return "the game world" end
+	local text, name = safeText(p), panelName(p)
+	return className(p) .. (name and (" name=" .. name) or "") .. (text and (' "' .. string.sub(text, 1, 60) .. '"') or "")
+end
+
+-- True if a click landing on `hit` reaches `target` (itself, a child such as its
+-- label, or the button a label belongs to).
+local function sameControl(hit, target)
+	return IsValid(hit) and (hit == target or target:IsOurChild(hit) or hit:IsOurChild(target) and hit.DoClick ~= nil)
+end
+
+local function centerOf(p)
+	local x, y, w, h = visibleRect(p)
+	if x then return math.floor(x + w / 2), math.floor(y + h / 2) end
+end
+
+local function matchScore(p, needle)
+	local text = string.lower(safeText(p) or "")
+	local class, name = string.lower(className(p)), string.lower(panelName(p) or "")
+	if text == needle then return 4 end
+	if class == needle or name == needle then return 3 end
+	if string.find(text, needle, 1, true) then return 2 end
+	if string.find(class, needle, 1, true) or string.find(name, needle, 1, true) then return 1 end
+	return 0
+end
+
+-- Best visible match for a class, name or text: exact beats partial, text beats
+-- class, and a panel that isn't covered beats one that is.
+local function findPanel(query)
+	local needle = string.lower(query)
+	local best, bestScore = nil, 0
+	local function walk(p)
+		if not p:IsVisible() then return end
+		local score = matchScore(p, needle)
+		if score > 0 then
+			local x, y = centerOf(p)
+			if x and sameControl(topPanelAt(x, y), p) then score = score + 0.5 end
+			if score > bestScore then
+				local parent = p:GetParent()
+				-- A window's title stands for the window.
+				best, bestScore = parent.lblTitle == p and parent or p, score
+			end
+		end
+		for _, child in ipairs(p:GetChildren()) do walk(child) end
+	end
+	for _, child in ipairs(vgui.GetWorldPanel():GetChildren()) do walk(child) end
+	return best
+end
+
+-- The panel named by args.panel (a panel object, "@focus", or a class/name/text) or
+-- args.mark. nil if neither is given; errors if nothing matches.
+local function targetPanel(args)
+	if args.mark then
+		local mark = MCP.lastMarks and MCP.lastMarks[tonumber(args.mark)]
+		if not mark or not IsValid(mark.panel) then
+			error("mark " .. tostring(args.mark) .. " is not a panel on screen; take a new screenshot with marks", 0)
+		end
+		return mark.panel
+	end
+	if args.panel == nil then return nil end
+	if ispanel(args.panel) then
+		if not IsValid(args.panel) then error("the target panel no longer exists", 0) end
+		return args.panel
+	end
+	local found
+	if args.panel == "@focus" then found = vgui.GetKeyboardFocus() else found = findPanel(tostring(args.panel)) end
+	if not IsValid(found) then error('no visible panel matches "' .. tostring(args.panel) .. '"', 0) end
+	return found
+end
+
+-- Lua files defining a panel's behaviour. Garry's Mod's own controls are only named
+-- when nothing more specific is known.
+local function panelSource(p)
+	local source, stock = {}, {}
+	for _, name in ipairs({ "Init", "DoClick", "Paint", "PerformLayout", "Think", "OnChange", "OnEnter", "OnValueChanged" }) do
+		local fn = p[name]
+		local info = isfunction(fn) and debug.getinfo(fn, "S")
+		if info and info.what ~= "C" then
+			local isStock = string.find(info.short_src, "^lua/vgui/") or string.find(info.short_src, "^lua/derma/")
+			local into = isStock and stock or source
+			into[name] = info.short_src .. ":" .. info.linedefined
+		end
+	end
+	return next(source) and source or stock
+end
+
+local function panelDetails(p)
+	local x, y = p:LocalToScreen(0, 0)
+	local w, h = p:GetSize()
+	local out = {
+		panel = describe(p), x = x, y = y, w = w, h = h,
+		enabled = p:IsEnabled(), mouseInput = p:IsMouseInputEnabled(), keyboardInput = p:IsKeyboardInputEnabled(),
+		focused = p:HasFocus(), source = panelSource(p), parents = {},
+	}
+	local parent = p:GetParent()
+	while IsValid(parent) and parent ~= vgui.GetWorldPanel() do
+		out.parents[#out.parents + 1] = describe(parent)
+		parent = parent:GetParent()
+	end
+	local cx, cy = centerOf(p)
+	local top = cx and topPanelAt(cx, cy)
+	if not cx then out.notClickable = "off-screen or scrolled out of view"
+	elseif not vgui.CursorVisible() then out.notClickable = "the mouse cursor is not active"
+	elseif not out.enabled then out.notClickable = "disabled"
+	elseif not sameControl(top, p) then
+		out.notClickable = IsValid(top) and ("covered by " .. describe(top)) or "takes no mouse input"
+	end
+	out.clickable = out.notClickable == nil
+	return out
+end
+
+local function panelTree(args)
+	local filter = args.filter and string.lower(args.filter)
+	local maxDepth, limit = args.maxDepth or 12, args.limit or 300
+	local lines, total = {}, 0
+
+	-- Returns the lines for p and its descendants, or nil if nothing matched.
+	local function walk(p, depth)
+		if depth > maxDepth or not (args.includeInvisible or p:IsVisible()) then return nil end
+		local block = {}
+		for _, child in ipairs(p:GetChildren()) do
+			for _, line in ipairs(walk(child, depth + 1) or {}) do block[#block + 1] = line end
+		end
+		if filter and matchScore(p, filter) == 0 and #block == 0 then return nil end
+		local x, y = p:LocalToScreen(0, 0)
+		local w, h = p:GetSize()
+		local flags = (p:IsVisible() and "" or " hidden") .. (p:IsEnabled() and "" or " disabled")
+		table.insert(block, 1, string.rep("  ", depth) .. describe(p) .. string.format(" [%d,%d %dx%d]", x, y, w, h) .. flags)
+		return block
+	end
+
+	for _, child in ipairs(vgui.GetWorldPanel():GetChildren()) do
+		for _, line in ipairs(walk(child, 0) or {}) do
+			total = total + 1
+			if total <= limit then lines[total] = line end
+		end
+	end
+	return { tree = table.concat(lines, "\n"), shown = #lines, total = total }
+end
+
+-- JSON-friendly summary of an arbitrary Lua value (hook arguments etc.).
+local function summarize(v, depth)
+	depth = depth or 0
+	local t = type(v)
+	if v == nil then return "nil" end
+	if t == "string" then return #v > 300 and (string.sub(v, 1, 300) .. "...") or v end
+	if t == "number" or t == "boolean" then return v end
+	if isentity(v) then
+		if not IsValid(v) then return { entity = "NULL" } end
+		local o = { entity = v:EntIndex(), class = v:GetClass() }
+		if v:IsPlayer() then o.name = v:Nick() end
+		return o
+	end
+	if isvector(v) then return { x = v.x, y = v.y, z = v.z } end
+	if isangle(v) then return { pitch = v.p, yaw = v.y, roll = v.r } end
+	if ispanel(v) then return IsValid(v) and describe(v) or "[NULL Panel]" end
+	if t == "table" and depth < 3 then
+		local o, n = {}, 0
+		for k, val in pairs(v) do
+			n = n + 1
+			if n > 50 then o["..."] = "truncated"; break end
+			o[isnumber(k) and k or tostring(k)] = summarize(val, depth + 1)
+		end
+		return o
+	end
+	return tostring(v)
+end
+
+----------------------------------------------------------------------
+-- Player actions, applied to the player command every tick
+----------------------------------------------------------------------
+MCP.player = MCP.player or { buttons = {}, move = nil, look = nil }
+
+local BUTTONS = {
+	attack = IN_ATTACK, attack2 = IN_ATTACK2, jump = IN_JUMP, duck = IN_DUCK,
+	forward = IN_FORWARD, back = IN_BACK, moveleft = IN_MOVELEFT, moveright = IN_MOVERIGHT,
+	use = IN_USE, reload = IN_RELOAD, speed = IN_SPEED, walk = IN_WALK, zoom = IN_ZOOM,
+	turnleft = IN_LEFT, turnright = IN_RIGHT, score = IN_SCORE, weapon1 = IN_WEAPON1, weapon2 = IN_WEAPON2,
+}
+
+hook.Add("CreateMove", "gmod_mcp_createmove", function(cmd)
+	local state, now = MCP.player, SysTime()
+
+	local buttons = cmd:GetButtons()
+	for name, expire in pairs(state.buttons) do
+		if expire > now then buttons = bit.bor(buttons, BUTTONS[name]) else state.buttons[name] = nil end
+	end
+	cmd:SetButtons(buttons)
+
+	local move = state.move
+	if move and move.expire > now then
+		if move.forward ~= 0 then cmd:SetForwardMove(move.forward) end
+		if move.side ~= 0 then cmd:SetSideMove(move.side) end
+		if move.up ~= 0 then cmd:SetUpMove(move.up) end
+	else
+		state.move = nil
+	end
+
+	local look = state.look
+	if look then
+		local current = cmd:GetViewAngles()
+		local angles = Angle(
+			math.Clamp(current.p + math.Clamp(look.pitch - current.p, -look.speed, look.speed), -89, 89),
+			current.y + math.Clamp(math.AngleDifference(look.yaw, current.y), -look.speed, look.speed), 0)
+		cmd:SetViewAngles(angles)
+		if math.abs(look.pitch - angles.p) < 0.15 and math.abs(math.AngleDifference(look.yaw, angles.y)) < 0.15 then
+			state.look = nil
+		end
+	end
+end)
+
+----------------------------------------------------------------------
+-- Virtual keyboard and mouse
+----------------------------------------------------------------------
+local KEYS = {
+	ENTER = 0x0D, ESCAPE = 0x1B, ESC = 0x1B, SPACE = 0x20, TAB = 0x09, BACKSPACE = 0x08, CAPSLOCK = 0x14,
+	SHIFT = 0xA0, LSHIFT = 0xA0, RSHIFT = 0xA1, CTRL = 0xA2, LCONTROL = 0xA2, RCONTROL = 0xA3,
+	ALT = 0xA4, LALT = 0xA4, RALT = 0xA5,
+	UP = 0x26, DOWN = 0x28, LEFT = 0x25, RIGHT = 0x27, HOME = 0x24, END = 0x23, PAGEUP = 0x21, PAGEDOWN = 0x22,
+	INSERT = 0x2D, DELETE = 0x2E,
+	["`"] = 0xC0, ["-"] = 0xBD, ["="] = 0xBB, ["["] = 0xDB, ["]"] = 0xDD, ["\\"] = 0xDC,
+	[";"] = 0xBA, ["'"] = 0xDE, [","] = 0xBC, ["."] = 0xBE, ["/"] = 0xBF,
+}
+for i = 1, 12 do KEYS["F" .. i] = 0x6F + i end
+for i = 0, 9 do KEYS[tostring(i)] = 0x30 + i; KEYS["PAD_" .. i] = 0x60 + i end
+for i = 65, 90 do KEYS[string.char(i)] = i end
+
+local MOUSE_BUTTONS = { left = 1, right = 2, middle = 3 }
+
+-- How long a press is held when the caller doesn't say: long enough for code that
+-- polls once per frame or tick to see it.
+local TAP_SECONDS = 0.06
+
+-- Things currently held, each with the time it expires and how to let go of it.
+MCP.held = MCP.held or {}
+
+local function hold(id, seconds, release)
+	MCP.held[id] = { expire = SysTime() + seconds, release = release }
+end
+
+local function releaseHeld(onlyExpired)
+	local now = SysTime()
+	for id, entry in pairs(MCP.held) do
+		if not onlyExpired or entry.expire <= now then
+			MCP.held[id] = nil
+			entry.release()
+		end
+	end
+end
+
+local function releaseAll()
+	releaseHeld(false)
+	MCP.player.buttons, MCP.player.move, MCP.player.look = {}, nil, nil
+end
+
+local function parseKeys(combo)
+	local codes = {}
+	for part in string.gmatch(string.upper(combo), "[^+]+") do
+		local name = string.gsub(string.Trim(part), "^KEY_", "")
+		if not KEYS[name] then error('unknown key "' .. part .. '"; use names such as F4, E, ENTER, LSHIFT or CTRL+A', 0) end
+		codes[#codes + 1] = KEYS[name]
+	end
+	if #codes == 0 then error("key is empty", 0) end
+	return codes
+end
+
+local function pressKeys(combo, holdMs)
+	local codes = parseKeys(combo)
+	for _, code in ipairs(codes) do native.key(code, true) end
+	local function release()
+		for i = #codes, 1, -1 do native.key(codes[i], false) end
+	end
+	if holdMs then
+		hold("key:" .. string.upper(combo), holdMs / 1000, release)
+	else
+		yieldFor(TAP_SECONDS)
+		release()
+		yieldFrames(2)
+	end
+end
+
+local function typeText(text)
+	local sent = 0
+	for _, code in utf8.codes(text) do
+		if code == 10 then code = 13 end
+		if code > 0xFFFF then
+			code = code - 0x10000
+			native.char(0xD800 + bit.rshift(code, 10))
+			native.char(0xDC00 + bit.band(code, 0x3FF))
+		else
+			native.char(code)
+		end
+		sent = sent + 1
+		if sent % 64 == 0 then yieldFrames(1) end
+	end
+	yieldFrames(2)
+end
+
+-- The screen point args refer to, and the panel if one was named.
+local function targetPoint(args)
+	local panel = targetPanel(args)
+	if panel then
+		local x, y = centerOf(panel)
+		if not x then error(describe(panel) .. " is off-screen or scrolled out of view", 0) end
+		return x, y, panel
+	end
+	if args.x and args.y then return math.floor(args.x), math.floor(args.y) end
+	error("give a target: panel, mark, or x and y", 0)
+end
+
+-- Errors unless input at the cursor would reach `panel`.
+local function checkReachable(hit, panel)
+	if not vgui.CursorVisible() then error("the mouse cursor is not active, so a player could not use " .. describe(panel), 0) end
+	if not sameControl(hit, panel) then
+		error(describe(panel) .. " cannot be reached; the mouse is over " .. (IsValid(hit) and describe(hit) or "nothing"), 0)
+	end
+	if not panel:IsEnabled() or not hit:IsEnabled() then error(describe(panel) .. " is disabled", 0) end
+end
+
+local function dragDestination(args, x, y)
+	if args.dragTo then return targetPoint(args.dragTo) end
+	return x + (args.drag.x or 0), y + (args.drag.y or 0)
+end
+
+local function useMouse(args)
+	local x, y, panel = targetPoint(args)
+	local button = MOUSE_BUTTONS[args.button or "left"]
+	if not button then error('button must be "left", "right" or "middle"', 0) end
+
+	native.mouse("move", x, y)
+	yieldFrames(2)
+	local hit = vgui.GetHoveredPanel()
+	if panel then checkReachable(hit, panel) end
+	local result = { x = x, y = y, over = IsValid(hit) and describe(hit) or "the game world" }
+
+	local function press(event)
+		native.mouse(event, x, y, button)
+		yieldFor(TAP_SECONDS)
+		native.mouse("up", x, y, button)
+		yieldFrames(2)
+	end
+
+	if args.drag or args.dragTo then
+		local toX, toY = dragDestination(args, x, y)
+		native.mouse("down", x, y, button)
+		yieldFor(TAP_SECONDS)
+		local steps = 10
+		for i = 1, steps do
+			native.mouse("move", math.Round(Lerp(i / steps, x, toX)), math.Round(Lerp(i / steps, y, toY)))
+			yieldFrames(1)
+		end
+		yieldFor(TAP_SECONDS)
+		native.mouse("up", toX, toY, button)
+		yieldFrames(2)
+		result.draggedTo = { x = toX, y = toY }
+	elseif args.holdMs then
+		native.mouse("down", x, y, button)
+		hold("mouse:" .. button, args.holdMs / 1000, function()
+			local cx, cy = input.GetCursorPos()
+			native.mouse("up", cx, cy, button)
+		end)
+	elseif args.click or args.double then
+		press("down")
+		if args.double then press("double") end
+	end
+	if args.scroll then
+		local direction = args.scroll > 0 and 1 or -1
+		for _ = 1, math.abs(args.scroll) do
+			native.mouse("wheel", x, y, direction)
+			yieldFrames(1)
+		end
+		yieldFrames(2)
+	end
+	return result
+end
+
+-- In a game the user can see, the engine follows their real mouse. Clicks call the
+-- panel's handler instead, which needs no cursor.
+local function useMouseDirectly(args)
+	if args.drag or args.dragTo or args.scroll or args.holdMs then
+		error("dragging, scrolling and holding need a hidden game (gmod_launch without visible)", 0)
+	end
+	local x, y, panel = targetPoint(args)
+	local hit = topPanelAt(x, y)
+	if panel then checkReachable(hit, panel) end
+	local result = { x = x, y = y, over = IsValid(hit) and describe(hit) or "the game world" }
+	if not (args.click or args.double) then return result end
+
+	local right = args.button == "right"
+	local handler = args.double and "DoDoubleClick" or right and "DoRightClick" or "DoClick"
+	local node = hit
+	while IsValid(node) and not node[handler] do node = node:GetParent() end
+	if IsValid(node) then
+		node[handler](node)
+	elseif IsValid(hit) then
+		local code = right and MOUSE_RIGHT or MOUSE_LEFT
+		hit:OnMousePressed(code)
+		if IsValid(hit) then hit:OnMouseReleased(code) end
+	end
+	yieldFrames(2)
+	return result
+end
+
+----------------------------------------------------------------------
+-- Screenshots. render.Capture only works inside a render pass, so captures are
+-- queued by runs and taken from DrawOverlay.
+----------------------------------------------------------------------
+local captures = {}
+
+-- Capture a screen rect and return the image (or an error table).
+local function captureRegion(x, y, w, h, fmt, quality)
+	local ok, data = pcall(render.Capture, {
+		format = fmt,
+		x = x, y = y, w = w, h = h,
+		quality = quality, alpha = false,
+	})
+	if not ok or not data then
+		return { error = "render.Capture failed (not in a render pass): " .. tostring(data) }
+	end
+	return { format = fmt, width = w, height = h, base64 = util.Base64Encode(data, true) }
+end
+
+----------------------------------------------------------------------
+-- Marks ("set-of-marks"): numbered labels over entities and clickable panels,
+-- drawn into an off-screen copy of the frame so the player never sees them.
+----------------------------------------------------------------------
+local markFonts = {}
+local function markFont()
+	local size = math.max(14, math.floor(ScrH() / 60))
+	local name = "gmod_mcp_mark_" .. size
+	if not markFonts[name] then
+		surface.CreateFont(name, { font = "Arial", size = size, weight = 800, antialias = true })
+		markFonts[name] = true
+	end
+	return name
 end
 
 local function collectPanelMarks(limit)
@@ -459,7 +593,7 @@ local function collectEntityMarks(limit, radius, includeOccluded)
 				local center = e:WorldSpaceCenter()
 				local sp = center:ToScreen()
 				if sp.visible and sp.x >= 0 and sp.y >= 0 and sp.x < sw and sp.y < sh
-					and not coveredByMenu(math.floor(sp.x), math.floor(sp.y)) then
+					and not topPanelAt(math.floor(sp.x), math.floor(sp.y)) then
 					local visible = true
 					if not includeOccluded then
 						local tr = util.TraceLine({ start = eye, endpos = center, filter = ply, mask = MASK_SHOT })
@@ -531,8 +665,7 @@ local function captureWithMarks(which, x, y, w, h, fmt, quality, args)
 		local item = { mark = n, kind = "panel", class = p.ClassName or p:GetClassName(),
 			x = m.x, y = m.y, w = m.w, h = m.h,
 			cx = math.floor(m.x + m.w / 2), cy = math.floor(m.y + m.h / 2) }
-		local nm = p.GetName and p:GetName()
-		if nm and nm ~= "" then item.name = nm end
+		item.name = panelName(p)
 		local txt = safeText(p)
 		if txt then item.text = string.sub(txt, 1, 80) end
 		legend[#legend + 1] = item
@@ -586,206 +719,187 @@ local function captureWithMarks(which, x, y, w, h, fmt, quality, args)
 	return res
 end
 
-function MCP.Screenshot(args)
-	local guard = captureGuard()
-	if guard then return guard end
-
-	local fmt = (args.format == "png") and "png" or "jpeg"
-	local w = (args.w and args.w > 0) and args.w or ScrW()
-	local h = (args.h and args.h > 0) and args.h or ScrH()
-	local x, y = args.x or 0, args.y or 0
-	local which = args.marks
-	if which == "entities" or which == "panels" or which == "both" then
-		return captureWithMarks(which, x, y, w, h, fmt, args.quality or 80, args)
+local function captureNow(args)
+	local x, y, w, h = args.x or 0, args.y or 0, args.w or ScrW(), args.h or ScrH()
+	if args.rect then x, y, w, h = unpack(args.rect) end
+	local format = args.format == "png" and "png" or "jpeg"
+	if args.marks and args.marks ~= "none" then
+		return captureWithMarks(args.marks, x, y, w, h, format, args.quality or 80, args)
 	end
-	return captureRegion(x, y, w, h, fmt, args.quality or 80)
+	return captureRegion(x, y, w, h, format, args.quality or 80)
 end
 
-function MCP.DumpVGUI(args)
-	local maxDepth = args.maxDepth or 12
-	local filter = args.filter and string.lower(args.filter) or nil
-	local includeInvisible = args.includeInvisible or false
-	local limit = args.limit or 1500
-	local count = 0
-	local truncated = false
+-- The pause menu blocks render.Capture and is still drawn on the frame that hides
+-- it, so captures wait for the frame after.
+local function takeCaptures()
+	if #captures == 0 then return end
+	if gui.IsGameUIVisible() then gui.HideGameUI() return end
+	for _, request in ipairs(captures) do request.result = captureNow(request.args) end
+	captures = {}
+end
 
-	local function walk(panel, depth)
-		if not IsValid(panel) or depth > maxDepth then return nil end
-		if count >= limit then truncated = true; return nil end
+local function panelRect(panel, padding)
+	local x, y, w, h = visibleRect(panel)
+	if not x then error(describe(panel) .. " is off-screen or scrolled out of view", 0) end
+	local x0, y0 = math.max(x - padding, 0), math.max(y - padding, 0)
+	return { x0, y0, math.min(x + w + padding, ScrW()) - x0, math.min(y + h + padding, ScrH()) - y0 }
+end
 
-		local vis = panel:IsVisible()
-		local cls = panel:GetClassName() or "?"
-		local nm = panel.GetName and panel:GetName() or nil
-		local text = safeText(panel)
+----------------------------------------------------------------------
+-- Tools
+----------------------------------------------------------------------
+local TOOLS = {}
+local currentRun
 
-		local children = {}
-		for _, child in ipairs(panel:GetChildren()) do
-			local c = walk(child, depth + 1)
-			if c then children[#children + 1] = c end
+function TOOLS.mouse(args)
+	return (native.hidden and useMouse or useMouseDirectly)(args)
+end
+
+function TOOLS.keyboard(args)
+	local panel = targetPanel(args)
+	if not args.text and not args.key and not args.release then error("give text, key, or release", 0) end
+	if args.release then releaseHeld(false) end
+	if panel then
+		if native.hidden then useMouse({ panel = panel, click = true }) else panel:RequestFocus() end
+	end
+	if args.text then
+		local focus = vgui.GetKeyboardFocus()
+		if not IsValid(focus) then error("nothing has keyboard focus; name a panel to type into", 0) end
+		if panel and not args.append then
+			if focus.SelectAllText then focus:SelectAllText() else pressKeys("CTRL+A") end
+			if args.text == "" then pressKeys("DELETE") end
 		end
+		typeText(args.text)
+	end
+	if args.key then pressKeys(args.key, args.holdMs) end
+	local focus = vgui.GetKeyboardFocus()
+	return { focus = IsValid(focus) and describe(focus) or "the game" }
+end
 
-		local selfMatch = true
-		if filter then
-			selfMatch = (string.find(string.lower(cls), filter, 1, true) and true)
-				or (nm and string.find(string.lower(nm), filter, 1, true) and true)
-				or (text and string.find(string.lower(text), filter, 1, true) and true)
-				or false
+function TOOLS.player(args)
+	local ply = LocalPlayer()
+	if not IsValid(ply) then error("no local player yet", 0) end
+	local state = MCP.player
+	if args.release then releaseAll() end
+
+	local expire = SysTime() + (args.holdMs or 100) / 1000
+	for _, name in ipairs(istable(args.buttons) and args.buttons or { args.buttons }) do
+		if not BUTTONS[name] then
+			error('unknown button "' .. tostring(name) .. '"; use ' .. table.concat(table.GetKeys(BUTTONS), ", "), 0)
 		end
-		local includeSelf = (includeInvisible or vis) and selfMatch
+		state.buttons[name] = expire
+	end
+	if args.forward or args.side or args.up then
+		local speed = math.max(ply:GetRunSpeed(), 1)
+		state.move = { forward = (args.forward or 0) * speed, side = (args.side or 0) * speed,
+			up = (args.up or 0) * speed, expire = expire }
+	end
+	if args.look then
+		local current, look = ply:EyeAngles(), args.look
+		local base = look.relative and current or Angle(look.pitch and 0 or current.p, look.yaw and 0 or current.y, 0)
+		state.look = { pitch = math.Clamp(base.p + (look.pitch or 0), -89, 89), yaw = base.y + (look.yaw or 0),
+			speed = look.instant and 360 or look.speed or 8 }
+		local limit = SysTime() + 3
+		repeat yieldFrames(1) until not state.look or SysTime() > limit
+	end
+	if not args.holdMs then yieldFor(math.max(expire - SysTime(), 0)) end
+	yieldFrames(1)
+	local pos, angles = ply:GetPos(), ply:EyeAngles()
+	return { pos = v2t(pos), eyeAngles = a2t(angles) }
+end
 
-		if includeSelf or #children > 0 then
-			count = count + 1
-			local x, y = panel:LocalToScreen(0, 0)
-			local w, h = panel:GetSize()
-			local node = { class = cls, x = x, y = y, w = w, h = h, visible = vis }
-			if nm and nm ~= "" then node.name = nm end
-			if text then node.text = text end
-			if #children > 0 then node.children = children end
-			return node
+function TOOLS.screenshot(args)
+	if not render or not render.Capture then error("screenshots need a loaded map", 0) end
+	local request = { args = args }
+	local panel = targetPanel(args)
+	if panel then request.args = table.Merge({ rect = panelRect(panel, args.padding or 0) }, args) end
+	captures[#captures + 1] = request
+	repeat yieldFrames(1) until request.result
+	local image = request.result
+	if image.error then error(image.error, 0) end
+	if panel then image.panel = describe(panel) end
+	local images = currentRun.images
+	images[#images + 1] = image
+end
+
+function TOOLS.panels(args)
+	if args.x and args.y then
+		local top = topPanelAt(args.x, args.y)
+		return IsValid(top) and panelDetails(top) or { panel = "the game world" }
+	end
+	local panel = targetPanel(args)
+	return panel and panelDetails(panel) or panelTree(args)
+end
+
+local function getState(args)
+	args = args or {}
+	local radius = args.radius or 1024
+	local maxEntities = args.maxEntities or 30
+	-- During a map/server load the client realm exists but its gameplay globals
+	-- (LocalPlayer, CurTime, ...) aren't installed yet, so LocalPlayer() throws
+	-- "attempt to call global 'LocalPlayer' (a nil value)". Report a loading
+	-- state instead of erroring when called mid-transition.
+	if type(LocalPlayer) ~= "function" then
+		return { loading = true, map = (game and game.GetMap and game.GetMap()) or nil }
+	end
+	local ply = LocalPlayer()
+	if not IsValid(ply) then return { loading = true, error = "no local player (in menu or loading)" } end
+
+	local origin = ply:GetPos()
+	local s = {
+		map = game.GetMap(),
+		curtime = CurTime(),
+		player = {
+			name = ply:Nick(),
+			steamid = ply:SteamID(),
+			pos = v2t(origin),
+			eyePos = v2t(ply:EyePos()),
+			eyeAngles = a2t(ply:EyeAngles()),
+			velocity = v2t(ply:GetVelocity()),
+			health = ply:Health(),
+			armor = ply:Armor(),
+			alive = ply:Alive(),
+			team = ply:Team(),
+			onGround = ply:IsOnGround(),
+			crouching = ply:Crouching(),
+		},
+	}
+
+	local wep = ply:GetActiveWeapon()
+	if IsValid(wep) then
+		s.weapon = {
+			class = wep:GetClass(),
+			clip1 = wep:Clip1(),
+			ammo1 = ply:GetAmmoCount(wep:GetPrimaryAmmoType()),
+		}
+	end
+
+	local tr = ply:GetEyeTrace()
+	if tr and tr.Hit then
+		s.aim = {
+			hit = true,
+			pos = v2t(tr.HitPos),
+			dist = math.floor(ply:EyePos():Distance(tr.HitPos)),
+			entity = IsValid(tr.Entity) and entInfo(tr.Entity, origin) or nil,
+		}
+	end
+
+	local nearby = {}
+	for _, e in ipairs(ents.FindInSphere(origin, radius)) do
+		if e ~= ply and IsValid(e) then
+			local info = entInfo(e, origin)
+			if info then nearby[#nearby + 1] = info end
 		end
-		return nil
 	end
+	table.sort(nearby, function(a, b) return (a.dist or 0) < (b.dist or 0) end)
+	while #nearby > maxEntities do table.remove(nearby) end
+	s.entities = nearby
 
-	local tree = walk(vgui.GetWorldPanel(), 0)
-	return { tree = tree or {}, count = count, truncated = truncated }
-end
-
--- Topmost visible panel containing a screen point. Deeper/later-drawn panels win.
-local function panelAt(x, y)
-	local best
-	local function walk(p)
-		if not IsValid(p) or not p:IsVisible() then return end
-		local px, py = p:LocalToScreen(0, 0)
-		local pw, ph = p:GetSize()
-		if x >= px and y >= py and x < px + pw and y < py + ph then
-			best = p
-			for _, c in ipairs(p:GetChildren()) do walk(c) end
-		end
-	end
-	walk(vgui.GetWorldPanel())
-	return best
-end
-
--- Resolve the target panel from args: by mark number (from the last marked
--- screenshot), by name/class/text substring, or x,y point.
-local function resolveTarget(args)
-	if args.mark then
-		local m = MCP.lastMarks and MCP.lastMarks[tonumber(args.mark)]
-		if m and IsValid(m.panel) then return m.panel end
-		return nil
-	end
-	if args.panel then return findPanel(string.lower(tostring(args.panel))) end
-	if args.x and args.y then return panelAt(math.floor(args.x), math.floor(args.y)) end
-	return nil
-end
-
--- Screenshot a single panel: resolve it (by name/class/text, screen point, or
--- keyboard focus), then crop the captured frame to its screen bounds plus padding.
-function MCP.ScreenshotPanel(args)
-	local target, how
-	if args.focused then
-		target, how = vgui.GetKeyboardFocus(), "focused panel"
-		if not IsValid(target) then return { error = "no panel currently has keyboard focus" } end
-	else
-		target = resolveTarget(args)
-		how = args.panel or (args.x and args.y and (args.x .. "," .. args.y)) or "(no selector: pass panel, x/y, or focused)"
-		if not IsValid(target) then return { error = "no panel found (" .. tostring(how) .. ")" } end
-	end
-
-	local guard = captureGuard()
-	if guard then return guard end
-
-	local px, py = target:LocalToScreen(0, 0)
-	local pw, ph = target:GetSize()
-	local pad = math.max(0, math.floor(args.padding or 0))
-
-	-- Expand by padding, then clamp to the screen so render.Capture stays in bounds.
-	local sw, sh = ScrW(), ScrH()
-	local x0 = math.Clamp(px - pad, 0, sw)
-	local y0 = math.Clamp(py - pad, 0, sh)
-	local x1 = math.Clamp(px + pw + pad, 0, sw)
-	local y1 = math.Clamp(py + ph + pad, 0, sh)
-	local w, h = math.floor(x1 - x0), math.floor(y1 - y0)
-	if w < 1 or h < 1 then
-		return { error = "panel has no on-screen area (offscreen or zero-size): " .. (target:GetClassName() or "?") }
-	end
-
-	local fmt = (args.format == "png") and "png" or "jpeg"
-	local res = captureRegion(math.floor(x0), math.floor(y0), w, h, fmt, args.quality or 80)
-	if not res.error then
-		res.panel = target:GetClassName()
-		local nm = target.GetName and target:GetName()
-		if nm and nm ~= "" then res.name = nm end
-		res.region = { x = math.floor(x0), y = math.floor(y0), w = w, h = h }
-	end
-	return res
-end
-
--- The engine overrides the VGUI cursor to the real mouse each frame, so a
--- positioned click via gui.Internal* lands at the wrong place. Instead we locate
--- the target panel and invoke its action directly — no OS cursor involved.
-function MCP.Cursor(args)
-	local target = resolveTarget(args)
-	if not IsValid(target) then
-		local how = args.mark and ("mark " .. tostring(args.mark) .. " - take a new marked screenshot")
-			or args.panel or (tostring(args.x) .. "," .. tostring(args.y))
-		return { error = "no panel found (" .. how .. ")" }
-	end
-
-	local px, py = target:LocalToScreen(0, 0)
-	local w, h = target:GetSize()
-	local cx, cy = math.floor(px + w / 2), math.floor(py + h / 2)
-
-	-- Best-effort visual cursor move (not relied upon for the click).
-	input.SetCursorPos(cx, cy)
-	if gui.InternalCursorMoved then gui.InternalCursorMoved(cx, cy) end
-
-	local result = { x = cx, y = cy, target = target:GetClassName() }
-	if args.click then
-		local right = args.button == "right"
-		local key = right and "DoRightClick" or "DoClick"
-		-- The hit panel is often a Label/child drawn on top of the real button
-		-- (e.g. spawn icons), so climb to the nearest ancestor with the handler.
-		local node, found = target, false
-		for _ = 1, 10 do
-			if not IsValid(node) then break end
-			if node[key] then found = true; break end
-			node = node:GetParent()
-		end
-		local mc = right and MOUSE_RIGHT or MOUSE_LEFT
-		pcall(function()
-			if found then node[key](node)
-			else target:OnMousePressed(mc); target:OnMouseReleased(mc) end
-		end)
-		result.clicked = right and "right" or "left"
-		result.invoked = found and node:GetClassName() or (target:GetClassName() .. ":OnMousePressed")
-	end
-	return result
-end
-
-function MCP.Type(args)
-	local text = tostring(args.text or "")
-	local target
-	if args.mark or args.panel then
-		target = resolveTarget(args)
-	else
-		target = vgui.GetKeyboardFocus()
-	end
-	if not IsValid(target) then return { error = "no target panel (give mark/panel or focus one)" } end
-	if not target.SetText then return { error = "target has no SetText: " .. (target:GetClassName() or "?") } end
-
-	local newText = text
-	if args.append and target.GetText then newText = (target:GetText() or "") .. text end
-	target:SetText(newText)
-	if target.SetValue then pcall(target.SetValue, target, newText) end
-	if target.SetCaretPos then pcall(target.SetCaretPos, target, #newText) end
-	-- Fire the common text-entry change/enter callbacks so filters/searches run.
-	for _, cb in ipairs({ "OnTextChanged", "OnChange", "OnValueChange" }) do
-		if target[cb] then pcall(target[cb], target, newText) end
-	end
-	if args.enter and target.OnEnter then pcall(target.OnEnter, target) end
-
-	return { typed = text, into = target:GetClassName() }
+	s.ui = {
+		cursorVisible = vgui.CursorVisible(),
+		gameUIVisible = gui.IsGameUIVisible and gui.IsGameUIVisible() or false,
+	}
+	return s
 end
 
 ----------------------------------------------------------------------
@@ -794,33 +908,6 @@ end
 -- sequence numbers (errors, events) restarted.
 ----------------------------------------------------------------------
 MCP.epoch = MCP.epoch or (tostring(math.floor(SysTime() * 1000)) .. "-" .. tostring(math.random(1, 1e6)))
-
--- JSON-friendly summary of an arbitrary Lua value (hook arguments etc.).
-local function summarize(v, depth)
-	depth = depth or 0
-	local t = type(v)
-	if v == nil then return "nil" end
-	if t == "string" then return #v > 300 and (string.sub(v, 1, 300) .. "...") or v end
-	if t == "number" or t == "boolean" then return v end
-	if isentity(v) then
-		if not IsValid(v) then return { entity = "NULL" } end
-		local o = { entity = v:EntIndex(), class = v:GetClass() }
-		if v:IsPlayer() then o.name = v:Nick() end
-		return o
-	end
-	if isvector(v) then return { x = v.x, y = v.y, z = v.z } end
-	if isangle(v) then return { pitch = v.p, yaw = v.y, roll = v.r } end
-	if t == "table" and depth < 1 then
-		local o, n = {}, 0
-		for k, val in pairs(v) do
-			n = n + 1
-			if n > 12 then o["..."] = "truncated"; break end
-			o[tostring(k)] = summarize(val, depth + 1)
-		end
-		return o
-	end
-	return tostring(v)
-end
 
 ----------------------------------------------------------------------
 -- Lua errors: structured capture via OnLuaError (client realm), de-duplicated
@@ -951,49 +1038,178 @@ function MCP.EvalCondition(args)
 end
 
 ----------------------------------------------------------------------
--- Dispatcher (single native entry point)
+-- Runs: one coroutine per tool call or script
 ----------------------------------------------------------------------
--- Wire method name (snake_case, sent by the native dispatcher) -> MCP function.
-local METHODS = {
-	lua_run = MCP.Run,
-	get_state = MCP.GetState,
-	input_set = MCP.SetInput,
-	input_clear = MCP.ClearInput,
-	look = MCP.Look,
-	press = MCP.Press,
-	dump_vgui = MCP.DumpVGUI,
-	cursor = MCP.Cursor,
-	type = MCP.Type,
-	screenshot = MCP.Screenshot,
-	screenshot_panel = MCP.ScreenshotPanel,
-	lua_errors = MCP.LuaErrors,
-	events = MCP.Events,
-	eval_condition = MCP.EvalCondition,
-}
+MCP.runs = MCP.runs or { nextId = 1, active = {} }
 
-function MCP._dispatch(name, argJson)
-	local fn = METHODS[name] or MCP[name]
-	if type(fn) ~= "function" then
-		return util.TableToJSON({ ok = false, error = "no such method: " .. tostring(name) })
+-- wait(seconds), or wait(fn, timeoutSeconds) until fn returns something truthy.
+local function wait(condition, timeout)
+	if isnumber(condition) then return yieldFor(condition) end
+	if not isfunction(condition) then error("wait needs a number of seconds or a function", 2) end
+	local limit = SysTime() + (timeout or 10)
+	while true do
+		local value = condition()
+		if value then return value end
+		if SysTime() >= limit then error("wait timed out after " .. (timeout or 10) .. "s", 2) end
+		coroutine.yield()
 	end
-
-	local args = {}
-	if argJson and argJson ~= "" then
-		local decoded = util.JSONToTable(argJson)
-		if type(decoded) == "table" then args = decoded end
-	end
-
-	local ok, res = pcall(fn, args)
-	if not ok then
-		return util.TableToJSON({ ok = false, error = tostring(res) })
-	end
-
-	-- Encode the envelope; guard against non-serialisable results.
-	local enc_ok, encoded = pcall(util.TableToJSON, { ok = true, result = res or {} })
-	if not enc_ok then
-		return util.TableToJSON({ ok = false, error = "result not serialisable: " .. tostring(encoded) })
-	end
-	return encoded
 end
 
-MsgN("[gmod-mcp] bootstrap agent loaded (v" .. MCP.version .. ")")
+-- Globals for a script: the game's, plus wait(), state() and the tools. Tools are
+-- callable tables so that one sharing a library's name (player) keeps the library.
+local function scriptEnvironment(run)
+	local env = { wait = wait, state = getState }
+	for name, tool in pairs(TOOLS) do
+		local function call(_, args)
+			local ok, result = pcall(tool, args or {})
+			if not ok then error(name .. ": " .. tostring(result), 2) end
+			return result
+		end
+		env[name] = setmetatable({}, { __index = _G[name], __call = call })
+	end
+	function env.print(...)
+		if run.finished then return print(...) end
+		local parts = {}
+		for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+		run.output[#run.output + 1] = table.concat(parts, "\t")
+	end
+	return setmetatable(env, { __index = _G, __newindex = _G })
+end
+
+local function newErrors(since)
+	local out = {}
+	for _, e in ipairs(MCP.errors.list) do
+		if e.seq > since and #out < 5 then
+			out[#out + 1] = { message = e.message, file = e.file, line = e.line, count = e.count }
+		end
+	end
+	return out
+end
+
+local function finishRun(run, failure, returns)
+	run.finished = true
+	run.error, run.returns = failure, returns
+	run.errors = newErrors(run.errorsBefore)
+	if run.isScript then releaseAll() end
+end
+
+local function stepRun(run)
+	if run.finished then return end
+	if SysTime() > run.deadline then
+		return finishRun(run, "timed out after " .. run.timeout .. "s\n" .. debug.traceback(run.thread))
+	end
+	currentRun = run
+	local results = { n = 0 }
+	local function collect(...) results = { n = select("#", ...), ... } end
+	collect(coroutine.resume(run.thread))
+	currentRun = nil
+	if not results[1] then
+		return finishRun(run, tostring(results[2]) .. (run.isScript and ("\n" .. debug.traceback(run.thread)) or ""))
+	end
+	if coroutine.status(run.thread) == "dead" then
+		local returns = {}
+		for i = 2, results.n do returns[i - 1] = summarize(results[i]) end
+		finishRun(run, nil, returns)
+	end
+end
+
+local function stepRuns()
+	releaseHeld(true)
+	for _, run in pairs(MCP.runs.active) do stepRun(run) end
+end
+
+local METHODS = {}
+
+-- args: { code } or { tool, args }, and timeoutMs -> { run }
+function METHODS.start(args)
+	local run = { output = {}, images = {}, errorsBefore = MCP.errors.seq, isScript = args.code ~= nil,
+		timeout = (args.timeoutMs or 15000) / 1000 }
+	run.deadline = SysTime() + run.timeout
+	local fn
+	if run.isScript then
+		if not CompileString then return { error = "Lua scripts need a loaded map" } end
+		fn = CompileString(args.code, "script", false)
+		if not isfunction(fn) then return { error = tostring(fn) } end
+		setfenv(fn, scriptEnvironment(run))
+	else
+		local tool = TOOLS[args.tool]
+		if not tool then return { error = "no such tool: " .. tostring(args.tool) } end
+		fn = function() return tool(args.args or {}) end
+	end
+	run.thread = coroutine.create(fn)
+	local id = MCP.runs.nextId
+	MCP.runs.nextId = id + 1
+	MCP.runs.active[id] = run
+	return { run = id }
+end
+
+-- args: { run } -> { finished } and, once finished, everything the run produced.
+function METHODS.poll(args)
+	local run = MCP.runs.active[args.run]
+	if not run then return { finished = true, error = "the run was lost: the map changed while it was in progress" } end
+	-- The main menu has no per-frame hooks to step runs.
+	if MENU_DLL then stepRuns() end
+	if not run.finished then return { finished = false } end
+	MCP.runs.active[args.run] = nil
+	return { finished = true, output = table.concat(run.output, "\n"), returns = run.returns, error = run.error,
+		errors = run.errors, images = run.images }
+end
+
+----------------------------------------------------------------------
+-- Frame hooks. Runs are stepped from Think, where changing the world is safe, and
+-- commands are drained from DrawOverlay, after all HUD and VGUI painting.
+-- PostRender stands in if another addon stops DrawOverlay reaching us, and
+-- DrawOverlay steps runs while the game is paused.
+----------------------------------------------------------------------
+local lastThink, lastOverlay, lastFrame, smoothFrames = 0, 0, 0, 0
+
+hook.Add("Think", "gmod_mcp_runs", function()
+	lastThink = SysTime()
+	stepRuns()
+end)
+
+local function overlay()
+	local now = SysTime()
+	smoothFrames = now - lastFrame < 0.1 and smoothFrames + 1 or 0
+	lastFrame = now
+	native.pump()
+	if now - lastThink > 0.25 then stepRuns() end
+	takeCaptures()
+end
+
+hook.Add("DrawOverlay", "gmod_mcp_pump", function()
+	lastOverlay = SysTime()
+	overlay()
+end)
+hook.Add("PostRender", "gmod_mcp_pump", function()
+	if SysTime() - lastOverlay > 0.25 then overlay() end
+end)
+
+-- Whether the main menu is up, or the player has fully joined and the hitches that
+-- follow a map load have settled.
+function METHODS.ready()
+	if MENU_DLL then return { ready = IsValid(pnlMainMenu) and gui.IsGameUIVisible(), realm = "menu" } end
+	local ply = isfunction(LocalPlayer) and LocalPlayer()
+	if not IsValid(ply) or ply:Nick() == "unconnected" then return { ready = false, realm = "client" } end
+	MCP.joinedAt = MCP.joinedAt or SysTime()
+	local settled = smoothFrames >= 30 or SysTime() - MCP.joinedAt > 15
+	return { ready = settled, realm = "client", map = game.GetMap(), player = ply:Nick() }
+end
+
+----------------------------------------------------------------------
+-- Dispatcher (single native entry point)
+----------------------------------------------------------------------
+METHODS.lua_errors = MCP.LuaErrors
+METHODS.events = MCP.Events
+METHODS.eval_condition = MCP.EvalCondition
+
+function MCP._dispatch(name, argJson)
+	local method = METHODS[name]
+	if not method then return util.TableToJSON({ ok = false, error = "no such method: " .. tostring(name) }) end
+	local ok, result = pcall(method, util.JSONToTable(argJson) or {})
+	if not ok then return util.TableToJSON({ ok = false, error = tostring(result) }) end
+	if result.error and table.Count(result) == 1 then return util.TableToJSON({ ok = false, error = result.error }) end
+	return util.TableToJSON({ ok = true, result = result })
+end
+
+MsgN("[gmod-mcp] in-game agent loaded (v" .. MCP.version .. ")")
