@@ -100,7 +100,7 @@ tool(
     connect: z.string().optional().describe("Local dedicated server to join instead: the IP and port it prints as \"Network: IP\" when starting. 127.0.0.1 may not reach it"),
     workshop: z.boolean().optional().describe("Load the user's workshop addons. Can take minutes"),
     visible: z.boolean().optional().describe("Show the game in a window on the user's screen, with sound, so they can watch. Only when they ask"),
-    allowMultiple: z.boolean().optional().describe("Launch even though a game is open. If it is the user's own game, only with their permission"),
+    allowMultiple: z.boolean().optional().describe("Launch even though a game is open. Check gmod_status first: if it is the user's own game, only with their permission"),
     attach: z.number().optional().describe("Process ID of an open game to connect to instead of launching. Only when the user asks"),
   },
   ({ attach: pid, ...options }) => (pid ? attach(pid) : launch(options))
