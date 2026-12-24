@@ -99,7 +99,7 @@ Outputs land in `build/bin/Release/`: `core.dll`, `injector.exe`, and a copy of
 
 ## Run
 
-1. Start Steam.
+1. Sign in to Steam. `gmod_launch` starts it when it is not running.
 2. Wire the MCP server into your client. Example (`claude_desktop_config.json` /
    Claude Code / Cursor):
 

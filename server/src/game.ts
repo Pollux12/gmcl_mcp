@@ -1,7 +1,7 @@
 // game.ts — the one game this server is connected to, and how it got there.
 
 import { GmodIpc } from "./ipc.js";
-import { injector } from "./injector.js";
+import { ensureSteam, injector } from "./injector.js";
 import { waitFor } from "./waitFor.js";
 
 export interface LaunchOptions {
@@ -93,6 +93,7 @@ export async function launch(options: LaunchOptions) {
     // Raw input would mix the watching user's mouse into the agent's aim.
     options.visible ? "+m_rawinput 0" : "+volume 0",
   ].join(" ");
+  await ensureSteam();
   const pid = await injector.launch(!options.visible, args);
   const ipc = new GmodIpc(pid);
   try {

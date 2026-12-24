@@ -1,4 +1,4 @@
-// injector.ts — thin wrapper around injector.exe, which prints one JSON object.
+// injector.ts — starts Steam, and wraps injector.exe, which prints one JSON object.
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -42,6 +42,31 @@ async function run(...args: string[]): Promise<any> {
   const result = JSON.parse(stdout.trim());
   if (!result.ok) throw new Error(result.error);
   return result;
+}
+
+const START_STEAM = String.raw`
+$steam = 'HKCU:\Software\Valve\Steam'
+if (-not (Get-Process steam -ErrorAction Ignore)) {
+  $exe = (Get-ItemProperty $steam).SteamExe.Replace('/', '\')
+  $null = Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = '"{0}" -silent' -f $exe }
+}
+$deadline = (Get-Date).AddSeconds(90)
+while ((Get-Date) -lt $deadline) {
+  $active = Get-ItemProperty "$steam\ActiveProcess"
+  if ($active.ActiveUser -and (Get-Process -Id $active.pid -ErrorAction Ignore).Name -eq 'steam') { exit 0 }
+  Start-Sleep -Milliseconds 500
+}
+exit 1`;
+
+/**
+ * Starts Steam if needed and waits until it is signed in. WMI creates the process, so
+ * it is outside this server's job object: ending the agent's session must not close
+ * Steam and the games the user opened from it.
+ */
+export async function ensureSteam(): Promise<void> {
+  await execFileAsync("powershell.exe", ["-NoProfile", "-Command", START_STEAM], { windowsHide: true }).catch(() => {
+    throw new Error("Steam did not start or is not signed in. Ask the user to check it.");
+  });
 }
 
 export const injector = {
