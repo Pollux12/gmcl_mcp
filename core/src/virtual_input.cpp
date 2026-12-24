@@ -1,6 +1,7 @@
 #include "virtual_input.h"
 #include "common.h"
 #include "pump.h"
+#include "session.h"
 
 #include "GarrysMod/Lua/Interface.h"
 #include "GarrysMod/Lua/LuaInterface.h"
@@ -16,6 +17,7 @@ namespace {
     POINT g_cursor = { 0, 0 };
     WPARAM g_mouseButtons = 0;
     bool g_keys[256] = {};
+    bool g_userControls = false;
 
     decltype(&GetCursorPos)     g_getCursorPos = nullptr;
     decltype(&SetCursorPos)     g_setCursorPos = nullptr;
@@ -23,14 +25,14 @@ namespace {
 
     BOOL WINAPI GetCursorPosHook(LPPOINT out) {
         HWND window = GameWindow();
-        if (!out || !window) return g_getCursorPos(out);
+        if (!out || !window || g_userControls) return g_getCursorPos(out);
         *out = g_cursor;
         return ClientToScreen(window, out);
     }
 
     BOOL WINAPI SetCursorPosHook(int x, int y) {
         HWND window = GameWindow();
-        if (!window) return g_setCursorPos(x, y);
+        if (!window || g_userControls) return g_setCursorPos(x, y);
         POINT p = { x, y };
         ScreenToClient(window, &p);
         g_cursor = p;
@@ -38,6 +40,7 @@ namespace {
     }
 
     SHORT WINAPI GetAsyncKeyStateHook(int key) {
+        if (g_userControls) return g_getAsyncKeyState(key);
         return (key >= 0 && key < 256 && g_keys[key]) ? static_cast<SHORT>(0x8000) : 0;
     }
 
@@ -102,6 +105,26 @@ bool InstallVirtualInput() {
     if (ok) MCP_LOG("virtual input installed");
     else MCP_ERR("virtual input failed to install");
     return ok;
+}
+
+void TrackUserControl(UINT msg, WPARAM w) {
+    if (msg == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) {
+        g_userControls = false;
+        return;
+    }
+    if (g_userControls || CurrentSession() != Session::Visible) return;
+    if (msg != WM_LBUTTONDOWN && msg != WM_RBUTTONDOWN) return;
+    // The agent's clicks are posted messages, which have no input source.
+    INPUT_MESSAGE_SOURCE source = {};
+    if (!GetCurrentInputMessageSource(&source) || source.originId == IMO_UNAVAILABLE) return;
+    g_userControls = true;
+    StopIdleWatchdog();
+    MCP_LOG("the user took over the game");
+}
+
+int NativeUserControls(lua_State* L) {
+    WithLua(L, [](GarrysMod::Lua::ILuaInterface* lua) { lua->PushBool(g_userControls); });
+    return 1;
 }
 
 int NativeMouse(lua_State* L) {

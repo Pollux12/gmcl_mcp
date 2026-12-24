@@ -153,7 +153,7 @@ return MyMenu.Total
   turn this off. Test servers need `-insecure` too if they are VAC-secured.
 - `connect` accepts only loopback, private network and Tailscale addresses.
 - `gmod_close` ends the process, so the game never saves its config. `quit` is refused.
-- It closes itself after 30 minutes without a command.
+- It closes itself after 30 minutes without a command, unless you have clicked into it.
 - Each hidden game has its own desktop, so several can run side by side
   (`allowMultiple`). Each agent session is connected to one game at a time.
 - You can open your own game next to it, but not through Steam, which counts any open copy
@@ -164,6 +164,9 @@ return MyMenu.Total
 `gmod_launch` with `visible: true` opens a normal window with sound. The agent uses it
 exactly as it would a hidden game, with its own cursor drawn in yellow, and your mouse
 stays yours. The window can take focus when it opens.
+
+Click into the window to play it yourself with your real mouse and keyboard. The agent's
+mouse is refused until you switch to another window; its other tools keep working.
 
 ## Development workflow
 

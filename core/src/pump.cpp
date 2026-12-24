@@ -4,6 +4,7 @@
 #include "dispatch.h"
 #include "lua_bridge.h"
 #include "console_log.h"
+#include "virtual_input.h"
 
 #include <cstring>
 
@@ -38,6 +39,7 @@ namespace {
     // state. After a map load (new client state) this re-resolves and reloads the
     // agent, which re-registers the DrawOverlay pump hook.
     LRESULT CALLBACK PumpWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+        TrackUserControl(msg, w);
         // Console capture waits for the agent: the engine discards listeners
         // registered before its menu state exists.
         if (Lua().TryResolve() && Lua().EnsureBootstrap())

@@ -13,6 +13,7 @@ namespace mcp {
 namespace {
     constexpr ULONGLONG kIdleLimitMinutes = 30;
     std::atomic<ULONGLONG> g_lastActivity{0};
+    std::atomic<bool> g_watchdogStopped{false};
 
     decltype(&CreateMutexA) g_createMutex = nullptr;
 
@@ -54,13 +55,17 @@ void StartIdleWatchdog() {
     if (CurrentSession() == Session::Attached) return;
     TouchActivity();
     std::thread([] {
-        while (GetTickCount64() - g_lastActivity < kIdleLimitMinutes * 60 * 1000)
+        while (GetTickCount64() - g_lastActivity < kIdleLimitMinutes * 60 * 1000) {
             Sleep(10 * 1000);
+            if (g_watchdogStopped) return;
+        }
         MCP_LOG("no agent activity; closing the launched game");
         // Terminating skips the engine's shutdown, which would save this game's
         // config over the user's.
         TerminateProcess(GetCurrentProcess(), 0);
     }).detach();
 }
+
+void StopIdleWatchdog() { g_watchdogStopped = true; }
 
 } // namespace mcp

@@ -114,13 +114,14 @@ bool LuaBridge::EnsureBootstrap() {
     std::string src;
     if (!ReadBootstrapSource(src)) return false;
 
-    // _G._mcp_native = { pump, mouse, key, char, session }
+    // _G._mcp_native = { pump, mouse, key, char, userControls, session }
     iface_->PushSpecial(SPECIAL_GLOB);
     iface_->CreateTable();
     iface_->PushCFunction(&NativePump);  iface_->SetField(-2, "pump");
     iface_->PushCFunction(&NativeMouse); iface_->SetField(-2, "mouse");
     iface_->PushCFunction(&NativeKey);   iface_->SetField(-2, "key");
     iface_->PushCFunction(&NativeChar);  iface_->SetField(-2, "char");
+    iface_->PushCFunction(&NativeUserControls); iface_->SetField(-2, "userControls");
     iface_->PushString(SessionName());   iface_->SetField(-2, "session");
     iface_->SetField(-2, "_mcp_native");
     iface_->Pop(1);

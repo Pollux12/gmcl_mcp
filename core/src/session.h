@@ -18,8 +18,9 @@ const char* SessionName();
 bool InstallInstanceLockBypass();
 
 // Records agent activity. A launched game that sees none for kIdleLimitMinutes
-// is terminated by the watchdog.
+// is terminated by the watchdog, unless it was stopped.
 void TouchActivity();
 void StartIdleWatchdog();
+void StopIdleWatchdog();
 
 } // namespace mcp

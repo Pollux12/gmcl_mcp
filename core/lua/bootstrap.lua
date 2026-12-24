@@ -442,6 +442,7 @@ local function dragDestination(args, x, y)
 end
 
 local function useMouse(args)
+	if native.userControls() then error("the user is using this game; the mouse works again once they leave its window", 0) end
 	local x, y, panel = targetPoint(args)
 	local button = MOUSE_BUTTONS[args.button or "left"]
 	if not button then error('button must be "left", "right" or "middle"', 0) end
@@ -1169,7 +1170,7 @@ end)
 
 -- Shows a watching user where the agent's cursor is.
 local function drawCursor()
-	if native.session ~= "visible" or not vgui.CursorVisible() then return end
+	if native.session ~= "visible" or native.userControls() or not vgui.CursorVisible() then return end
 	local x, y = input.GetCursorPos()
 	draw.NoTexture()
 	surface.SetDrawColor(0, 0, 0)
