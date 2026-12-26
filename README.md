@@ -119,11 +119,15 @@ Outputs land in `build/bin/Release/`: `core.dll`, `injector.exe`, and a copy of
    with `GMOD_PATH` (the `GarrysMod` folder).
 3. Ask the agent to call `gmod_launch` with a map.
 
+`server/launch-options.txt` holds the game's launch options, such as resolution, tickrate and
+FPS cap. It is read at every launch, so changes need no rebuild or restart. When joining a
+dedicated server, the server sets the tickrate.
+
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
-| `gmod_launch` | Start a hidden, muted game at 1920x1080 on a map, a local dedicated server or the main menu. Can also be visible, load workshop addons, or attach to an open game |
+| `gmod_launch` | Start a hidden, muted game on a map, a local dedicated server or the main menu. Can also be visible, load workshop addons, or attach to an open game |
 | `gmod_close` | Close the launched game |
 | `gmod_status` | List open games and who opened them |
 | `gmod_lua_run` | Run a Lua script that can `wait()` and call the tools below as functions |

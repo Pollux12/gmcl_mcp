@@ -7,7 +7,8 @@
     "gmod-mcp": "dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "launch-options.txt"
   ],
   "scripts": {
     "build": "tsc",

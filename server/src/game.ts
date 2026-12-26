@@ -1,5 +1,6 @@
 // game.ts — the one game this server is connected to, and how it got there.
 
+import fs from "node:fs";
 import { GmodIpc } from "./ipc.js";
 import { ensureSteam, injector } from "./injector.js";
 import { waitFor } from "./waitFor.js";
@@ -18,6 +19,8 @@ interface Game {
   /** Started by gmod_launch (by any agent), as opposed to by the user. */
   launched: boolean;
 }
+
+const LAUNCH_OPTIONS = new URL("../launch-options.txt", import.meta.url);
 
 let current: Game | null = null;
 
@@ -88,7 +91,8 @@ export async function launch(options: LaunchOptions) {
   }
 
   const args = [
-    "-multirun -insecure -windowed -w 1920 -h 1080 +fps_max 60 +fps_max_menu 60",
+    "-multirun -insecure -windowed",
+    fs.readFileSync(LAUNCH_OPTIONS, "utf8").replace(/\s+/g, " ").trim(),
     options.workshop ? "" : "-noworkshop",
     // Raw input would mix the watching user's mouse into the agent's aim.
     options.visible ? "+m_rawinput 0" : "+volume 0",
